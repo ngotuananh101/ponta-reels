@@ -1,10 +1,12 @@
 # Ponta Studio — Software Architecture & Implementation Specification
 
-**Version:** 1.0 | **Status:** Proposed / ready for implementation | **Date:** 2026-12-02
+**Version:** 2.0 | **Status:** M0 completed (operator reported); resume at M1 | **Date:** 2026-12-02
 
 ## 0. Instructions for the coding agent
 
-Build a self-hosted AI-assisted video studio on top of HyperFrames. Treat this document as the implementation contract, not as a claim that features already exist. Implement milestones sequentially; each milestone must pass its acceptance criteria before moving on. Keep the application runnable after every milestone. Record deviations and rationale in `docs/adr/`.
+Build a self-hosted, provider-agnostic AI-assisted video studio on top of HyperFrames with optional distributed CPU/GPU execution.
+
+**Continuation directive:** M0 is reported complete by the operator. Preserve the existing repository, lockfile, working fixtures, migrations and ADRs. Read `IMPLEMENTATION_STATUS.md`, inspect existing code and run relevant regression checks. Do not recreate the foundation or repeat M0. Record any specific missing evidence or incompatibility and fix only blocking regressions. Start M1, not M3/M4; the new compute contract is an additive change. Existing working implementation choices take precedence over illustrative paths in this document unless a documented ADR justifies migration. Treat this document as the implementation contract, not as a claim that features already exist. Implement milestones sequentially; each milestone must pass its acceptance criteria before moving on. Keep the application runnable after every milestone. Record deviations and rationale in `docs/adr/`.
 
 Before implementation, inspect the official HyperFrames documentation and installed package exports. Pin mutually compatible versions of HyperFrames CLI, Player and SDK in the lockfile. Verify Node requirements, browser setup, FFmpeg, CLI flags and SDK methods with a real fixture. Do not invent APIs, use unpinned `npx` in production, or fork the rendering engine. If an upstream feature is missing, isolate the workaround in an adapter and document it.
 
@@ -16,12 +18,13 @@ Deliver working code, migrations, tests, Docker Compose, `.env.example`, sample 
 - Provider-neutral: no mandatory Claude Code, Claude subscription, hosted HyperFrames account or paid AI service. Manual editing and rendering work without AI credentials.
 - User-configurable OpenAI-compatible endpoint, model and key, including local Ollama/LM Studio; optional native provider adapters later.
 - Native HyperFrames project portability: export a complete composition bundle with assets; render independently of this app.
+- Optional remote CPU/GPU execution, including interactive notebook batch execution; no GPU or external notebook required for manual rendering.
 - Self-hosted, multi-user-ready, production-safe by default; single-node Docker Compose first.
 - UI supports Vietnamese and English; default locale vi-VN; timestamps stored UTC.
 
 ### Non-goals for initial release
 
-Do not build a full CapCut clone, arbitrary HTML-to-WYSIWYG conversion, distributed rendering cluster, real-time collaborative editing, billing, social publishing or model training. Do not claim that arbitrary AI-generated JS is fully editable through a visual timeline. Advanced compositions remain code-editable.
+Do not build a full CapCut clone, arbitrary HTML-to-WYSIWYG conversion, frame-sharded rendering cluster, real-time collaborative editing, billing, social publishing or model training. Do not claim that arbitrary AI-generated JS is fully editable through a visual timeline. Advanced compositions remain code-editable.
 
 ## 2. Stack and architectural decisions
 
@@ -31,7 +34,8 @@ Do not build a full CapCut clone, arbitrary HTML-to-WYSIWYG conversion, distribu
 | Web | React, Vite, Tailwind CSS, shadcn/ui, Zustand, TanStack Query, React Router, Monaco |
 | API | Fastify, Zod, OpenAPI, structured Pino logs |
 | Database | PostgreSQL, Drizzle ORM, checked-in migrations |
-| Jobs | BullMQ + Redis (no eviction for queue data) |
+| Jobs | PostgreSQL authoritative jobs and leases; BullMQ + Redis for trusted local dispatch and reconciliation (no eviction) |
+| Remote compute | Outbound HTTPS worker protocol, TypeScript and Python SDKs; interactive notebooks plus authorized dedicated workers |
 | Storage | Local filesystem adapter first; S3-compatible adapter later |
 | AI | Provider interfaces; OpenAI-compatible HTTP adapter first; optional Vercel AI SDK behind adapter |
 | Video | HyperFrames Player + SDK where compatible, CLI render worker, Chromium, FFmpeg/ffprobe |
@@ -58,6 +62,10 @@ flowchart TD
   O --> S
   R --> D
   AI --> D
+  A --> C[Compute scheduler and lease API]
+  C --> D
+  N[Interactive notebooks / authorized remote workers] -->|Outbound HTTPS| C
+  N -->|Scoped artifact transfers| S
   A -->|job updates| B
 ```
 
@@ -82,6 +90,10 @@ ponta-studio/
     storage/            # safe artifact operations
     security/           # policy, URL validation, redaction
     config/             # typed env parsing
+    worker-protocol/    # versioned JSON Schema and generated contracts
+    worker-sdk-js/      # remote worker client and executor registry
+  python/ponta-worker/  # Python SDK, hardware probes, executors
+  notebooks/            # Colab, Kaggle and local Jupyter batch notebooks
   fixtures/demo/
   infra/{docker,proxy}/
   docs/{adr,api,security,operations}/
@@ -236,6 +248,60 @@ Render flow: authorize and snapshot -> enqueue -> materialize bundle -> validate
 
 Initial configurable policy (not benchmark): 1 concurrent render per node, 1 per workspace, 120 seconds video duration, 1080p, 30 fps, 500 MB per upload, 15-minute render timeout, 2-minute AI timeout, 10 GB workspace quota. Reject over-limit jobs before enqueue; enforce disk/CPU/RAM/PID/time limits in executor. Benchmark before increasing caps. Keep failed diagnostics bounded and redacted; cleanup temp files after success/failure/cancellation and periodic orphan sweeps.
 
+## 9A. Distributed compute architecture (normative)
+
+### Control plane and compute plane
+
+The API, PostgreSQL, scheduler, artifact storage and Redis remain on the control plane. Local CPU rendering is the default and must work offline from remote compute. Dedicated GPU machines may run a connected worker; notebook environments use explicitly user-initiated finite batch execution by default. No public Redis, database, inbound notebook server or tunnel is required. No automatic notebook launch, quota circumvention, idle keepalive or unattended notebook daemon. Check platform terms at implementation and before release; if external job fetching is not permitted, use an exported job bundle and manual result import entirely within the notebook. Do not assume paid access removes restrictions. Do not promise availability, runtime duration or GPU allocation.
+
+M1 introduces only the versioned task envelope, executor interface, immutable input manifest and local adapter; M3 implements leases and remote dispatch; M4 delivers notebook clients. Preserve existing local queue behavior via adapter. Do not run two independent schedulers that can claim the same job: PostgreSQL conditional claims are authoritative once remote dispatch is enabled; BullMQ messages are wakeups or local dispatch hints, not ownership grants.
+
+### Task contract and persistence
+
+Use versioned JSON Schema as the cross-language wire contract; generate TS and Python types and test shared fixtures. A task contains taskId, workspaceId (server derived), projectId, revisionId, taskType, schemaVersion, executorVersion, validated parameters, immutable input manifest with content hashes, resource requirements, execution policy, attempt, deadline and idempotency key. No arbitrary command strings, host paths, provider secrets or executable Python from job payloads. Executors are installed and allowlisted by the operator; native HTML/JS remains untrusted render input. Model identifiers must be allowlisted, pinned to revisions, and license-compatible; disable remote model code by default.
+
+Add migrations in M3 for `compute_workers` (owner/workspace scope, mode, capability snapshot, lastSeen, revokedAt), `worker_credentials` (hashed token, scope, expiration), `task_attempts` (jobId, attempt, workerId, leaseId, fencingToken, expiresAt, deadline, state), and `task_artifacts` (attemptId, logicalPath, checksum, size, verified state). In M7 add `workflow_runs` and `workflow_steps` with immutable DAG definition and dependencies. Existing jobs remain the user-visible source of truth. Enforce uniqueness of attempt numbers, one active lease per task, and immutable artifact publication. Backfill existing jobs with local execution defaults without destroying data.
+
+### Scheduling and lifecycle
+
+Execution modes: local-only (default), hybrid, remote-only, manual-notebook. Match task type, executor/schema version, model, available CPU/RAM/VRAM, supported precision, GPU runtime, disk, concurrency and workspace policy before scoring. Prefer cached models among compatible workers; optionally rank by configured cost, speed or VRAM. Unknown cost/throughput is unknown, not zero. CPU fallback only if explicitly allowed and executor supports it; never silently substitute model or reduce quality. Show waiting-for-compatible-worker and actionable failure reasons. Manual notebook tasks require explicit user selection and cannot be claimed by automatic workers unless operator changes policy.
+
+States: queued -> leased -> running -> succeeded/failed/cancelled; cancellation may pass through cancelling; lease expiry returns eligible jobs to queued or waiting for manual intervention. Atomic claim transaction uses row locking or compare-and-set; increment fencing token on each claim. All progress, renew, failure and completion requests must match active worker, attempt and fencing token. Expired or stale attempts cannot publish results. Renew only during actual active work; default dedicated worker heartbeat 15s, lease 90s (configurable), bounded total deadline. Interactive notebook may renew during a user-initiated task only where permitted; otherwise use a bounded manual batch lease. A dedicated-worker disconnect can be retried on a compatible worker; a notebook disconnect must not auto-start another notebook. Cancel is cooperative plus hard timeout for local processes; remote cancellation revokes publication even if remote process cannot be stopped immediately.
+
+Retries: retain existing render retry limit (one transient retry); configurable media retry ceiling default 3, only for classified safe transient failures. Never automatically repeat uncertain billable provider calls. Progress is monotonic within an attempt, unknown when unmeasurable. Checkpoint at independently verifiable outputs (e.g. completed images), not arbitrary model state; resume only when executor/model/input hashes match. Duplicate complete requests return the prior result or conflict without republishing. Garbage collect abandoned attempt artifacts after retention.
+
+### Worker API (proposed application endpoints)
+
+All routes under `/api/v1/workers`; authenticated HTTPS, version negotiation, strict request schemas, bounded payloads, rate limits and audit logs.
+
+| Method / path | Purpose |
+|---|---|
+| POST /register | Exchange short-lived single-use enrollment code for scoped credential |
+| POST /heartbeat | Update capability snapshot and liveness for authorized connected worker |
+| GET /jobs | List permitted eligible jobs for manual notebook selection |
+| POST /jobs/claim | Claim selected job or next compatible job for connected workers |
+| GET /jobs/:id/manifest | Get attempt-scoped inputs and transfer tickets |
+| POST /jobs/:id/progress | Record phase/progress/checkpoint references |
+| POST /jobs/:id/renew | Renew active lease subject to deadline |
+| POST /jobs/:id/artifacts | Request bounded upload ticket for named output |
+| POST /jobs/:id/complete | Verify artifacts and atomically publish result |
+| POST /jobs/:id/fail | Record classified sanitized failure |
+| GET /jobs/:id/status | Check cancellation and lease state |
+
+Separate owner-only UI endpoints for enrollment, revoke, disable/drain, capabilities and execution preferences. Credential is workspace-scoped and task permissions limited; lease token is attempt-specific. Use TLS, token expiry/rotation, revocation and redacted logs. No master storage credentials in worker. Use short-lived signed object URLs or authenticated streaming endpoints for local storage; bind to exact object, size, method, attempt and expiration. Support resumable transfers where practical, validate SHA-256 and actual media with bounded probes before publication. Never trust remote worker to enforce security or report hardware honestly; only enroll trusted workers for confidential assets. Notebook providers can see inputs and outputs; require explicit consent for external processing. No patient/customer secrets by default. Do not expose worker tokens in notebooks, outputs, shared repositories or persisted browser storage. Use getpass or platform secrets.
+
+### Executor SDKs and hardware compatibility
+
+TypeScript SDK handles HyperFrames and FFmpeg; Python SDK handles ML and can invoke pinned local Node CLI as optional adapter. Both implement probe, validate, prepare, execute, cancel/checkpoint and cleanup. Probe actual CUDA availability, GPU model/count/VRAM, precision support, disk/RAM, installed model and runtime versions, FFmpeg encoders and browser GPU capability. A CUDA device does not imply NVENC or WebGL. Probe actual short encoding/render, use CPU encoder/software browser only when policy allows. Verify installed HyperFrames flags before enabling optional GPU acceleration; do not hardcode unsupported CLI arguments. GPU primarily benefits ML inference; no guaranteed render speedup.
+
+Notebook setup: `notebooks/Google_Colab.ipynb`, `Kaggle_GPU.ipynb`, `Jupyter_Local.ipynb`. Cells: instructions and terms; install pinned SDK from this repository or a versioned release; hardware probe; authenticate using secret prompt; select one task or import job bundle; download/verify inputs; explicitly execute finite batch; show actual progress; verify/upload or export results; clean temporary files and credentials. Internet-disabled Kaggle uses approved pre-staged dependencies/model assets and manual bundle/result transfer. Do not embed a secret or claim a pip package exists before publishing it. Bundle import/export uses manifest checksums and authorized task/attempt identity; reject stale results or mismatched revisions. Session termination is expected; persist completed artifact checkpoints on control plane where authorized. Notebook GPU support is opt-in and experimental until verified on each platform.
+
+### GPU executor catalog and UI
+
+Implement in M5 incrementally: `audio.transcribe` (faster-whisper), `image.diffusers` (small compatible model first), optional `image.comfyui`, `audio.tts`, `video.diffusers` / Wan, upscaling and local LLM via separately verified adapters. Each declares supported models, parameter schema, resource requirements and output formats. Do not install every model automatically; cache pinned model weights within permitted session/storage limits. Validate license, memory and model access; fail clearly on OOM or gated weights. Provide CPU or API alternatives only where compatible. Start with one real GPU transcription and one image generation fixture, not all executors simultaneously.
+
+Compute Workers UI: actual connected/offline/draining state, capability probe timestamp, environment, GPU/VRAM, task/model support, queue, attempts, logs, enrollment/revocation, manual notebook instructions and execution policy. Never fabricate telemetry or progress. Settings default to local-only; hybrid opt-in, prefer cached compatible models, configurable retry and fallback. Show policy, privacy and platform constraints before exporting workloads.
+
 ## 10. Security architecture — release blockers
 
 HyperFrames compositions contain executable browser code. Treat all imported, generated and user-written HTML/JS as hostile, even for single-user deployment.
@@ -279,32 +345,53 @@ Operational metrics: queue depth/age, render duration and failures, CPU/RAM/disk
 
 ## 12. Implementation milestones and acceptance criteria
 
-### M0 — Technical spike / foundation
+### M0 — Technical spike / foundation [COMPLETED — operator reported]
 
 - Scaffold workspace, strict TS, lint/test/build, Docker development services and pinned HyperFrames dependencies.
 - Verify official Player, SDK, CLI contracts on a native fixture with text, image, finite animation and audio; record actual commands/API signatures in `docs/adr/001-hyperframes.md`.
 - Implement isolated preview/render approach or document trusted-only restriction. Verify a real 5-second 720p/1080p fixture renders; ffprobe confirms expected dimensions, duration tolerance within one frame or documented encoder tolerance, playable output and audio.
 - Acceptance: fresh clone documented commands run; no Claude credential needed; no fake render. Identify upstream API gaps before M1.
 
-### M1 — Manual video studio MVP
+### M1 — Manual video studio MVP + compute-ready foundation [NEXT]
 
-- Auth/workspace ownership, project CRUD, portable starter template, revision commits, asset upload, Monaco source editor, isolated preview, render queue, SSE, download/export.
-- Acceptance: user can create project, edit title, save, preview, render and download real MP4 without AI key; restart preserves project and job state; stale revision rejected; export renders independently; cancel works; cross-workspace read/write/download denied.
+- Preserve M0. Auth/workspaces, project CRUD, revision commits, assets, Monaco source editor, isolated preview, local render queue, SSE, download/export.
+- Add versioned task envelope, executor registry abstraction and immutable artifact manifest; use local executor only. Keep remote compute disabled. No Python SDK or remote scheduling implementation yet.
+- Acceptance: create/edit/save/preview/render/download real MP4 without any AI/GPU credentials; restart preserves state; stale revisions rejected; standalone export renders; cancel works; cross-workspace access denied; local job contract tests pass and M0 fixture still renders.
 
 ### M2 — Provider-neutral AI
 
-- Provider configuration, encryption, connection test, generation/edit jobs, bounded repair, candidate review/apply and usage metadata.
-- Acceptance: one real OpenAI-compatible endpoint and one local endpoint tested (operator supplies credentials/model); same app works with either without code changes; fake provider used only in automated tests; missing/invalid key and timeouts handled; prompt injection cannot access secrets/shell; unsafe file changes rejected; app still works without AI.
+- Provider configuration, encrypted secrets, connection test, generation/edit jobs, bounded repair, candidate review/apply, usage metadata. Reuse M1 job abstraction.
+- Acceptance: actual OpenAI-compatible and local endpoint tests when operator supplies access; missing/invalid key, timeouts, unsafe edits and prompt injection handled; manual mode still works. External tests lacking credentials are explicitly blocked, not marked passed.
 
-### M3 — Visual editing
+### M3 — Distributed compute and remote workers
 
-- Native composition inspection, scene manager, timeline tracks, playhead synchronization, typed edits, inspector, undo/redo, source round-trip, template import/export.
-- Acceptance: drag/trim supported clips updates canonical timing and preview; render matches committed revision; unsupported scripts visibly code-only; source round-trip preserves unknown elements; undo/redo and conflict handling tested.
+- Implement section 9A persistence, scheduler, enrollment, leases/fencing, scoped transfers, dedicated TypeScript remote worker, worker management UI and compute settings. Migrate existing jobs additively; retain local default.
+- Acceptance: actual remote CPU render on another process/container/host using HTTPS protocol, matching revision/hash and playable output; no public Redis/DB; race tests for duplicate claims, stale completion, cancel, lost worker, retry, transfer integrity, token revocation and workspace isolation; local render regression passes. GPU not required yet.
 
-### M4 — Media automation and production hardening
+### M4 — Python SDK and interactive notebook integration
 
-- Optional TTS/transcription/image/video adapters, subtitles, brand kits, template library, quotas, audit, monitoring, backups; add S3 only if required.
-- Acceptance: independent provider switching, real media fixture, network isolation and cross-tenant tests, malicious composition tests, restore rehearsal, load/cancellation/restart tests, documented production checklist. Do not declare multi-tenant/public readiness unless all security blockers pass.
+- Generate Python wire types, implement client, hardware probes and manual batch workflow; deliver three runnable notebooks and offline bundle transfer; document platform rules and test prerequisites.
+- Acceptance: real notebook task round-trip with verified artifact and CUDA computation on an available permitted GPU; test lost session, expired lease, missing internet/dependencies, no GPU and manual export/import. Record Colab and Kaggle results separately; if unavailable mark platform verification blocked, do not claim support proven or rerun M0. Local Jupyter/CPU tests are not substitutes for actual GPU tests. No unattended free-notebook worker.
+
+### M5 — AI media generation and GPU executors
+
+- Real transcription and image generation adapters first; TTS, video, ComfyUI and other adapters incrementally behind capability flags. Integrate generated media as normal assets with provenance and model revision; preserve user consent and quotas.
+- Acceptance: real GPU transcription and image fixtures when compatible hardware/model access provided; verify output and checkpoint recovery, capability mismatch, OOM and provider errors; composition with generated media renders; CPU/manual workflow remains independent. Optional adapters must not be advertised until verified.
+
+### M6 — Advanced visual editor and timeline
+
+- Native inspection, scene manager, timeline tracks, playhead sync, typed edits, inspector, undo/redo, source round-trip, templates and brand kits.
+- Acceptance: drag/trim updates canonical source and preview; render matches committed revision; unsupported scripts code-only; round-trip preserves unknown source; undo/redo and conflicts tested.
+
+### M7 — Workflow builder and automation
+
+- Versioned DAG tasks, dependency validation, typed inputs/outputs, per-step executor selection, explicit cost/consent gates, pause/resume, manual notebook waiting states, partial checkpoint reuse. No arbitrary shell workflow nodes.
+- Acceptance: actual script/media/composition/render workflow using local and remote executors; dependency failure propagation, cancellation, resume and duplicate delivery tested; no automatic notebook launch; billable calls not silently repeated.
+
+### M8 — Production hardening
+
+- Quotas, audit, monitoring, backups, restore, load testing, dependency scanning, S3 adapter if required, remote security review and operator documentation. All earlier security gates apply from their first implementation, not deferred here.
+- Acceptance: cross-tenant and malicious composition tests, worker abuse and credential revocation tests, restore rehearsal, load/cancel/restart tests, documented release checklist. No public multi-tenant readiness claim until security blockers pass.
 
 ## 13. Test matrix and definition of done
 
@@ -314,7 +401,7 @@ For each milestone run `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build` 
 
 ## 14. Agent kickoff prompt
 
-> Read ARCHITECTURE.md fully. Inspect the repository and official HyperFrames documentation. Start with M0 only. Implement the monorepo foundation and real Player/CLI smoke fixture, verify package versions and APIs, and document the preview/render isolation decision. Run tests and report exact results, files changed, deviations, blockers and whether M0 acceptance criteria pass. Do not implement later milestones until M0 is complete. Never require Claude subscription; never invent upstream APIs; preserve native composition portability. Continue with M1 only after the milestone review.
+> Read ARCHITECTURE.md v2.0 fully. M0 is completed according to the operator. Inspect the existing repository, IMPLEMENTATION_STATUS.md and ADRs; preserve working code and run targeted regression checks. Do not scaffold again or restart M0. Update the implementation checklist to the revised roadmap and implement M1 only, including the local compute-ready task envelope and executor abstraction. Do not implement remote scheduling, Python SDK or notebooks yet. Follow all M1 acceptance criteria, verify a real MP4 and report exact commands/results, deviations, blockers and next steps. Stop at the milestone review before proceeding to M2. Never require Claude subscription, invent upstream APIs, expose Redis publicly or sacrifice native composition portability.
 
 ## 15. References and verification notes
 
@@ -324,4 +411,9 @@ For each milestone run `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build` 
 - https://github.com/heygen-com/hyperframes/blob/main/docs/reference/html-schema.mdx — native composition contract.
 - https://github.com/heygen-com/hyperframes/blob/main/docs/concepts/compositions.mdx — nested compositions.
 
-Architecture is proposed, not implemented or benchmarked. Upstream documentation was reviewed for integration direction; package compatibility and security isolation must be proven during M0. All limits, stack choices and product name are proposed defaults, adjustable by ADR without changing the provider-neutral and native-composition goals.
+Architecture is proposed, not implemented or benchmarked. Upstream documentation was reviewed for integration direction; package compatibility and security isolation evidence from completed M0 must be retained and regression-tested as needed. All limits, stack choices and product name are proposed defaults, adjustable by ADR without changing the provider-neutral and native-composition goals.
+
+- https://research.google.com/colaboratory/faq.html — review current runtime restrictions before notebook execution.
+- https://www.kaggle.com/docs/notebooks — review current notebook policies, internet settings and accelerators.
+
+Version 2.0 adds proposed distributed compute contracts; actual platform availability, GPU drivers, model licenses and performance have not been verified in this repository by the architecture author. M0 status is operator-reported, not independently audited.

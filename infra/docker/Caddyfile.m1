@@ -1,0 +1,32 @@
+{
+  admin off
+  auto_https off
+  servers {
+    max_header_size 32KB
+  }
+}
+
+http://{$STUDIO_HOST}:8080 {
+  @api path /api/v1/*
+  handle @api {
+    reverse_proxy api:8080 {
+      flush_interval -1
+    }
+  }
+  handle {
+    root * /srv/web
+    encode gzip
+    header {
+      X-Content-Type-Options nosniff
+      Referrer-Policy no-referrer
+      Permissions-Policy "camera=(), microphone=(), geolocation=()"
+      Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data:; font-src 'self'; frame-src {$PREVIEW_ORIGIN}; form-action 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+    }
+    try_files {path} /index.html
+    file_server
+  }
+}
+
+http://{$PREVIEW_HOST}:8080 {
+  reverse_proxy preview:8081
+}
