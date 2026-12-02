@@ -21,6 +21,7 @@ RUN pnpm install --frozen-lockfile \
     && rm -rf /var/lib/apt/lists/*
 COPY tsconfig.json tsconfig.build.json eslint.config.mjs ./
 COPY packages/ packages/
+COPY apps/ apps/
 COPY tests/ tests/
 COPY fixtures/ fixtures/
 RUN chown -R node:node /workspace

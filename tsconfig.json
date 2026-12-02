@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["packages/**/*.ts", "tests/**/*.ts"]
+  "include": ["packages/**/*.ts", "tests/**/*.ts", "apps/api/**/*.ts", "apps/executor/**/*.ts", "apps/worker/**/*.ts", "apps/preview/**/*.ts"]
 }

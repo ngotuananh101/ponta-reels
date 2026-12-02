@@ -11,4 +11,10 @@
 !tests/**
 !fixtures/
 !fixtures/**
+!apps/
+!apps/**
+!infra/
+!infra/docker/
+!infra/docker/Caddyfile*
 **/node_modules/
+**/dist/

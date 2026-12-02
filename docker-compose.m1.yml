@@ -1,0 +1,111 @@
+# Private Compose deployment. This file intentionally publishes no host ports.
+x-app: &app
+  image: ${STUDIO_IMAGE:-ponta-studio:local-m1}
+  build: { context: ., dockerfile: infra/docker/m1.Dockerfile, target: studio }
+  init: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  networks: [control]
+x-db-env: &db-env
+  DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL for the private PostgreSQL instance}
+  STORAGE_ROOT: /data/blobs
+
+services:
+  postgres:
+    image: postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ponta}
+      POSTGRES_USER: ${POSTGRES_USER:-ponta}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a private PostgreSQL password}
+    volumes: [database:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [control]
+    restart: unless-stopped
+  redis:
+    image: redis:8.10.3-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    command: [redis-server, --save, '', --appendonly, 'no', --maxmemory-policy, noeviction]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [control]
+    restart: unless-stopped
+  api:
+    <<: *app
+    command: [node, dist/apps/api/main.js]
+    environment:
+      <<: *db-env
+      NODE_ENV: production
+      APP_URL: ${APP_URL:?Set the external studio origin}
+      PREVIEW_ORIGIN: ${PREVIEW_ORIGIN:?Set a separate external preview origin}
+      PREVIEW_SIGNING_KEY: ${PREVIEW_SIGNING_KEY:?Set a 32-byte hex signing key}
+      PORT: 8080
+    volumes: [blobs:/data/blobs]
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [control, edge]
+  preview:
+    <<: *app
+    command: [node, dist/apps/preview/main.js]
+    environment:
+      APP_URL: ${APP_URL}
+      PREVIEW_ORIGIN: ${PREVIEW_ORIGIN}
+      PREVIEW_SIGNING_KEY: ${PREVIEW_SIGNING_KEY}
+      STORAGE_ROOT: /data/blobs
+    volumes: [blobs:/data/blobs:ro]
+    networks: [edge]
+  worker:
+    <<: *app
+    command: [node, dist/apps/worker/main.js]
+    environment:
+      <<: *db-env
+      REDIS_URL: redis://redis:6379
+      MAILBOX_ROOT: /exchange
+    volumes: [blobs:/data/blobs, exchange:/exchange]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+  executor:
+    image: ${EXECUTOR_IMAGE:-ponta-executor:local-m1}
+    build: { context: ., dockerfile: infra/docker/m1.Dockerfile, target: media }
+    entrypoint: [node, dist/apps/executor/main.js]
+    environment:
+      MAILBOX_ROOT: /exchange
+    init: true
+    network_mode: none
+    volumes: [exchange:/exchange]
+    tmpfs: ["/tmp:size=2g,mode=1777"]
+    shm_size: 512m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 2.0
+    mem_limit: 4g
+    pids_limit: 256
+    restart: unless-stopped
+  proxy:
+    image: ${PROXY_IMAGE:-ponta-proxy:local-m1}
+    build: { context: ., dockerfile: infra/docker/m1.Dockerfile, target: proxy }
+    environment:
+      STUDIO_HOST: ${STUDIO_HOST:?Set the studio request hostname}
+      PREVIEW_HOST: ${PREVIEW_HOST:?Set a separate preview request hostname}
+      PREVIEW_ORIGIN: ${PREVIEW_ORIGIN}
+    networks:
+      edge:
+        aliases: ["${STUDIO_HOST}", "${PREVIEW_HOST}"]
+    restart: unless-stopped
+    depends_on: [api, preview]
+
+networks:
+  control: { internal: true }
+  edge: { internal: true }
+volumes:
+  database:
+  blobs:
+  exchange:

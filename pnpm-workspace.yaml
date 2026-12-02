@@ -6,6 +6,7 @@ packages:
 allowBuilds:
   esbuild: true
   sharp: false
+  msgpackr-extract: false
 
 minimumReleaseAgeExclude:
   - '@hyperframes/core@0.10.7'

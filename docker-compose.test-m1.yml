@@ -1,0 +1,14 @@
+services:
+  proxy:
+    command: [caddy, run, --config, /etc/caddy/Caddyfile.test, --adapter, caddyfile]
+  journey:
+    build: {context: ., dockerfile: infra/docker/m1.Dockerfile, target: media}
+    image: ${EXECUTOR_IMAGE:-ponta-executor:local-m1}
+    command: [node, dist/tests/integration/m1-journey.js]
+    environment:
+      APP_URL: ${APP_URL}
+    networks: [edge]
+    shm_size: 512m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    profiles: [test]
