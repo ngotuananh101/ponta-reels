@@ -1,0 +1,14 @@
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.json
+!tsconfig.build.json
+!eslint.config.mjs
+!packages/
+!packages/**
+!tests/
+!tests/**
+!fixtures/
+!fixtures/**
+**/node_modules/

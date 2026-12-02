@@ -1,0 +1,18 @@
+packages:
+  - apps/*
+  - packages/*
+
+# The only build hook needed by the workspace is the native esbuild helper.
+allowBuilds:
+  esbuild: true
+  sharp: false
+
+minimumReleaseAgeExclude:
+  - '@hyperframes/core@0.10.7'
+  - '@hyperframes/lint@0.10.7'
+  - '@hyperframes/parsers@0.10.7'
+  - '@hyperframes/player@0.10.7'
+  - '@hyperframes/sdk@0.10.7'
+  - '@hyperframes/share@0.10.7'
+  - '@hyperframes/studio-server@0.10.7'
+  - hyperframes@0.10.7

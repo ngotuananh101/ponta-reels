@@ -1,0 +1,26 @@
+{
+  "name": "ponta-studio",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.18.0",
+  "engines": { "node": ">=24.22.3 <25" },
+  "scripts": {
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json",
+    "smoke": "pnpm build && node dist/tests/render/smoke.js"
+  },
+  "devDependencies": {
+    "@hyperframes/player": "0.10.7",
+    "@hyperframes/sdk": "0.10.7",
+    "@types/node": "24.10.0",
+    "eslint": "9.39.1",
+    "gsap": "3.14.2",
+    "hyperframes": "0.10.7",
+    "playwright-core": "1.61.1",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.50.0",
+    "vitest": "4.1.0"
+  }
+}

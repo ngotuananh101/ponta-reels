@@ -1,0 +1,8 @@
+{
+  "name": "@ponta-studio/hyperframes",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@hyperframes/sdk": "0.10.7"
+  }
+}
