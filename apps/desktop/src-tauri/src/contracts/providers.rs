@@ -21,6 +21,10 @@ pub enum AuthHeader {
     Bearer,
 }
 
+#[allow(
+    clippy::result_unit_err,
+    reason = "Provider parsers map opaque validation failures to fixed field codes"
+)]
 pub fn normalize_gateway_base(raw: &str) -> Result<String, ()> {
     static SHAPE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i-u:^https://)[^/?#@]+(?:/[a-zA-Z0-9_./~-]*)?$").unwrap());
@@ -43,6 +47,11 @@ pub fn normalize_gateway_base(raw: &str) -> Result<String, ()> {
     }
     Ok(base.into())
 }
+
+#[allow(
+    clippy::result_unit_err,
+    reason = "Provider parsers map opaque validation failures to fixed field codes"
+)]
 pub fn validate_model(raw: &str) -> Result<String, ()> {
     let model = js_trim(raw);
     if model.is_empty() || raw.encode_utf16().count() > 160 || raw.chars().any(char::is_control) {
@@ -50,6 +59,11 @@ pub fn validate_model(raw: &str) -> Result<String, ()> {
     }
     Ok(model.into())
 }
+
+#[allow(
+    clippy::result_unit_err,
+    reason = "Provider parsers map opaque validation failures to fixed field codes"
+)]
 pub fn validate_label(raw: &str) -> Result<String, ()> {
     let label = js_trim(raw);
     if label.is_empty() || label.encode_utf16().count() > 100 {
@@ -57,6 +71,11 @@ pub fn validate_label(raw: &str) -> Result<String, ()> {
     }
     Ok(label.into())
 }
+
+#[allow(
+    clippy::result_unit_err,
+    reason = "Provider parsers map opaque validation failures to fixed field codes"
+)]
 pub fn validate_secret(raw: &str) -> Result<String, ()> {
     if !(1..=4096).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(());

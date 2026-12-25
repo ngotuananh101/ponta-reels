@@ -122,8 +122,7 @@ pub struct AiRunView {
     pub id: String,
     pub base_revision_id: String,
     pub provider: ProviderChoice,
-    #[serde(deserialize_with = "required_nullable")]
-    pub prompt: Option<String>,
+    pub prompt: String,
     pub state: AiRunState,
     pub phase: AiPhase,
     pub sequence: i64,
@@ -271,6 +270,11 @@ impl<'de> Deserialize<'de> for AgentResult {
         Ok(result)
     }
 }
+
+#[allow(
+    clippy::result_unit_err,
+    reason = "The wire contract intentionally hides all untrusted agent diagnostics"
+)]
 pub fn parse_agent_result(bytes: &[u8]) -> Result<AgentResult, ()> {
     if bytes.len() > AI_WIRE_BYTES {
         return Err(());
@@ -511,10 +515,13 @@ mod tests {
         .is_err());
     }
     #[test]
-    fn run_view_nullable_fields_are_required() {
-        let mut v = json!({"id":"id","baseRevisionId":"base","provider":{"id":"provider","configVersion":1,"label":"name","kind":"claude_api","model":"m","recipient":"host","isDefault":false},"prompt":null,"state":"cancelling","phase":"editing","sequence":1,"errorCode":null,"candidateId":null,"appliedRevisionId":null,"usage":null});
+    fn run_view_requires_raw_prompt_and_preserves_whitespace() {
+        let raw = " \t café \r\n  ";
+        let mut v = json!({"id":"id","baseRevisionId":"base","provider":{"id":"provider","configVersion":1,"label":"name","kind":"claude_api","model":"m","recipient":"host","isDefault":false},"prompt":raw,"state":"cancelling","phase":"editing","sequence":1,"errorCode":null,"candidateId":null,"appliedRevisionId":null,"usage":null});
         let view: AiRunView = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(serde_json::to_value(view).unwrap(), v);
+        v["prompt"] = Value::Null;
+        assert!(serde_json::from_value::<AiRunView>(v.clone()).is_err());
         v.as_object_mut().unwrap().remove("prompt");
         assert!(serde_json::from_value::<AiRunView>(v).is_err());
     }
