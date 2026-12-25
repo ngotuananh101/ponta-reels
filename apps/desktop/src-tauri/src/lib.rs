@@ -1,5 +1,8 @@
 extern crate self as ponta_studio;
 
+pub mod error;
+pub use error::{AppError, AppResult};
+
 pub fn crate_ready() -> bool {
     true
 }
