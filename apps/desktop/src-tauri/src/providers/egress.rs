@@ -271,52 +271,135 @@ fn bounded_body(body: DialBody, signal: CancellationToken, deadline: Instant) ->
     ))
 }
 
-// A misconfigured gateway may echo its authorization header even in a 200 SSE.
-// Withhold just the matching prefix across chunks; a complete match aborts the
-// stream. A prefix table keeps repeated partial matches linear in wire bytes.
-fn guard_credential(body: DialBody, secret: zeroize::Zeroizing<String>) -> DialBody {
-    fn advance(key: &[u8], prefix: &[usize], mut n: usize, byte: u8) -> usize {
-        while n > 0 && key[n] != byte {
-            n = prefix[n - 1];
+fn reflected(value: &Value, secret: &str) -> bool {
+    match value {
+        Value::String(s) => s.contains(secret),
+        Value::Array(items) => items.iter().any(|item| reflected(item, secret)),
+        Value::Object(fields) => fields.values().any(|item| reflected(item, secret)),
+        _ => false,
+    }
+}
+
+// Parse data as the SSE consumer will, but forward the original event verbatim.
+// A short credential can also be a field name, delimiter, or JSON syntax.
+fn check_event(event: &[u8], secret: &str) -> Result<(), EgressError> {
+    use EgressError::Unreachable as Blocked;
+    let text = std::str::from_utf8(event).map_err(|_| EgressError::InvalidRequest)?;
+    let mut data = String::new();
+    for line in text.trim_start_matches('\u{feff}').split(['\r', '\n']) {
+        let (name, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        if name == "data" {
+            data.push_str(value);
+            data.push('\n');
+        } else if value.contains(secret)
+            || (!matches!(name, "event" | "id" | "retry") && name.contains(secret))
+        {
+            return Err(Blocked);
         }
-        n + usize::from(key[n] == byte)
     }
-    let key = secret.as_bytes();
-    let mut prefix = vec![0; key.len()];
-    for i in 1..key.len() {
-        prefix[i] = advance(key, &prefix, prefix[i - 1], key[i]);
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(());
     }
-    Box::pin(stream::try_unfold(
-        (body.fuse(), secret, prefix, 0),
-        |(mut body, secret, prefix, pending)| async move {
-            let key = secret.as_bytes();
-            let mut matched = 0;
-            let output = match body.next().await.transpose()? {
-                Some(chunk) => {
-                    matched = pending;
-                    for &byte in &chunk {
-                        matched = advance(key, &prefix, matched, byte);
-                        if matched == key.len() {
-                            return Err(Unreachable);
-                        }
-                    }
-                    if pending == 0 {
-                        chunk.slice(..chunk.len() - matched)
+    let leaked = if data.starts_with(['{', '[', '"']) {
+        let json = serde_json::from_str(data).map_err(|_| Blocked)?;
+        reflected(&json, secret)
+    } else {
+        data.contains(secret)
+    };
+    if leaked {
+        return Err(Blocked);
+    }
+    Ok(())
+}
+
+// Input is already bounded by AI_WIRE_BYTES. Hold one complete SSE event until
+// its blank terminator arrives, including split CR/LF, UTF-8 and JSON escapes.
+// Valid events are forwarded verbatim; a rejected event releases no bytes.
+#[derive(Default)]
+struct SseGuard {
+    event: Vec<u8>,
+    line_len: usize,
+    pending_cr: bool,
+}
+impl SseGuard {
+    fn finish_event(&mut self, secret: &str, output: &mut Vec<u8>) -> Result<(), EgressError> {
+        if self.event.is_empty() {
+            return Ok(());
+        }
+        check_event(&self.event, secret)?;
+        output.append(&mut self.event);
+        Ok(())
+    }
+    fn push(&mut self, chunk: Bytes, secret: &str) -> Result<Vec<u8>, EgressError> {
+        let mut output = Vec::new();
+        let mut offset = 0;
+        while offset < chunk.len() {
+            let byte = chunk[offset];
+            if self.pending_cr {
+                self.pending_cr = false;
+                if byte == b'\n' {
+                    self.event.push(byte);
+                    offset += 1;
+                    if self.line_len == 0 {
+                        self.finish_event(secret, &mut output)?;
                     } else {
-                        let len = pending + chunk.len() - matched;
-                        Bytes::from(
-                            [
-                                &key[..pending.min(len)],
-                                &chunk[..len.saturating_sub(pending)],
-                            ]
-                            .concat(),
-                        )
+                        self.line_len = 0;
+                    }
+                    continue;
+                }
+                // The CR was a standalone line ending; decide its effect before
+                // processing the next byte.
+                if self.line_len == 0 {
+                    self.finish_event(secret, &mut output)?;
+                } else {
+                    self.line_len = 0;
+                }
+            }
+            match byte {
+                b'\r' => {
+                    self.event.push(byte);
+                    self.pending_cr = true;
+                }
+                b'\n' => {
+                    self.event.push(byte);
+                    if self.line_len == 0 {
+                        self.finish_event(secret, &mut output)?;
+                    } else {
+                        self.line_len = 0;
                     }
                 }
-                None if pending > 0 => Bytes::copy_from_slice(&key[..pending]),
-                None => return Ok(None),
-            };
-            Ok(Some((output, (body, secret, prefix, matched))))
+                _ => {
+                    self.event.push(byte);
+                    self.line_len += 1;
+                }
+            }
+            offset += 1;
+        }
+        Ok(output)
+    }
+}
+fn guard_credential(body: DialBody, secret: zeroize::Zeroizing<String>) -> DialBody {
+    Box::pin(stream::try_unfold(
+        (body.fuse(), secret, SseGuard::default()),
+        |(mut body, secret, mut guard)| async move {
+            while let Some(chunk) = body.next().await {
+                let output = guard.push(chunk?, &secret)?;
+                if !output.is_empty() {
+                    return Ok(Some((Bytes::from(output), (body, secret, guard))));
+                }
+            }
+            if guard.event.is_empty() && !guard.pending_cr {
+                return Ok(None);
+            }
+            guard.pending_cr = false;
+            let mut output = Vec::new();
+            guard.finish_event(&secret, &mut output)?;
+            if output.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some((Bytes::from(output), (body, secret, guard))))
         },
     ))
 }
@@ -442,7 +525,29 @@ pub async fn relay_messages_with_headers(
     dial: &dyn PinnedDialer,
     signal: CancellationToken,
 ) -> Result<Response, EgressError> {
+    relay_for_call(
+        request,
+        headers,
+        conn,
+        policy,
+        dial,
+        signal.clone(),
+        &signal,
+    )
+    .await
+}
+
+pub(super) async fn relay_for_call(
+    request: &[u8],
+    headers: &RelayHeaders,
+    conn: &ProbeSnapshot,
+    policy: &RelayPolicy<'_>,
+    dial: &dyn PinnedDialer,
+    signal: CancellationToken,
+    caller: &CancellationToken,
+) -> Result<Response, EgressError> {
     let deadline = transfer_deadline();
+    let cancelled = || signal.is_cancelled() || caller.is_cancelled() || Instant::now() >= deadline;
     let send = async {
         let body = validate_body(request, &conn.model, policy.tool_names)?;
         if !(1..=4096).contains(&conn.secret.len())
@@ -463,7 +568,7 @@ pub async fn relay_messages_with_headers(
             Ok(ip) => ip,
             Err(_) => checked_answers(dial.resolve(host, port).await)?[0],
         };
-        if signal.is_cancelled() || Instant::now() >= deadline {
+        if cancelled() {
             return Err(Unreachable);
         }
         let upstream = dial
@@ -518,7 +623,7 @@ pub async fn relay_messages_with_headers(
             } else {
                 None
             };
-            if signal.is_cancelled() || Instant::now() >= deadline {
+            if cancelled() {
                 return Err(Unreachable);
             }
             callback(status, message.as_deref().map(str::as_bytes));
@@ -534,6 +639,7 @@ pub async fn relay_messages_with_headers(
     tokio::select! {
         biased;
         _ = signal.cancelled() => Err(Unreachable),
+        _ = caller.cancelled() => Err(Unreachable),
         result = timeout_at(deadline, send) => result.unwrap_or(Err(Unreachable)),
     }
 }
@@ -563,6 +669,8 @@ pub(super) mod tests {
     pub struct Fake {
         pub requests: Mutex<Vec<DialRequest>>,
         resolutions: AtomicUsize,
+        pub cancel_on_resolve: Option<CancellationToken>,
+        answers: Option<Vec<IpAddr>>,
         reply: Mutex<Option<Result<DialResponse, EgressError>>>,
     }
     impl Fake {
@@ -595,7 +703,13 @@ pub(super) mod tests {
                     ("gateway.example", 8443) | ("api.anthropic.com", 443)
                 ));
                 let n = self.resolutions.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![IpAddr::from([1, 1, 1, n as u8 + 1])])
+                if let Some(caller) = &self.cancel_on_resolve {
+                    caller.cancel();
+                }
+                Ok(self
+                    .answers
+                    .clone()
+                    .unwrap_or_else(|| vec![IpAddr::from([1, 1, 1, n as u8 + 1])]))
             })
         }
         fn dial(
@@ -1010,6 +1124,162 @@ pub(super) mod tests {
         );
     }
     #[tokio::test]
+    async fn relay_rejects_mixed_dns_before_dial() {
+        let fake = Fake {
+            answers: Some(vec![
+                IpAddr::from([1, 1, 1, 1]),
+                IpAddr::from([10, 0, 0, 1]),
+            ]),
+            ..Fake::default()
+        };
+        let result =
+            relay_messages(DATA, &snapshot(), &POLICY, &fake, CancellationToken::new()).await;
+        assert_eq!(result.unwrap_err(), EgressError::DestinationDenied);
+        assert!(fake.requests.lock().unwrap().is_empty());
+    }
+
+    async fn sse_chunks(secret: &str, wire: &str) -> axum::body::BodyDataStream {
+        let mut conn = snapshot();
+        conn.secret = secret.to_owned().into();
+        let chunks = wire
+            .bytes()
+            .map(|b| Ok(Bytes::from(vec![b])))
+            .collect::<Vec<_>>();
+        let fake = Fake::once(DialResponse {
+            status: 200,
+            content_type: "text/event-stream".into(),
+            body: Box::pin(stream::iter(chunks)),
+        });
+        relay_messages(DATA, &conn, &POLICY, &fake, CancellationToken::new())
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream()
+    }
+
+    #[tokio::test]
+    async fn rejects_decoded_json_reflection_before_releasing_any_event_bytes() {
+        for (key, encoded) in [
+            (r#"ab"cd"#, r#"ab\"cd"#),
+            (r"ab\cd", r"ab\\cd"),
+            ("DummyKey", r"D\u0075mmy\u004bey"),
+        ] {
+            for newline in ["\r\n", "\n", "\r"] {
+                let value = format!("{{\"value\":\"Bearer {encoded}\"}}");
+                let parts = ["{\"items\":[", &value, "]}"];
+                let wire = format!(
+                    "event: ping{newline}{}{newline}",
+                    parts
+                        .iter()
+                        .map(|part| format!("data: {part}"))
+                        .collect::<Vec<_>>()
+                        .join(newline)
+                );
+                assert_eq!(wire.matches("data: {\"items\":[").count(), 1);
+                assert!(wire.contains(&value));
+                for formatting in ["normal", "no-space", "crlf-split"] {
+                    let mut raw = wire.clone();
+                    let mut chunks = Vec::new();
+                    if formatting == "no-space" {
+                        raw = wire.replace("data: ", "data:");
+                    }
+                    for byte in raw.bytes() {
+                        if formatting == "crlf-split" && byte == b'\r' {
+                            chunks.push(Ok(Bytes::from_static(b"\r")));
+                        } else {
+                            chunks.push(Ok(Bytes::from(vec![byte])));
+                        }
+                    }
+                    let fake = Fake::once(DialResponse {
+                        status: 200,
+                        content_type: "text/event-stream".into(),
+                        body: Box::pin(stream::iter(chunks)),
+                    });
+                    let mut conn = snapshot();
+                    conn.secret = key.to_owned().into();
+                    let mut body =
+                        relay_messages(DATA, &conn, &POLICY, &fake, CancellationToken::new())
+                            .await
+                            .unwrap()
+                            .into_body()
+                            .into_data_stream();
+                    let mut seen = Vec::new();
+                    while let Some(chunk) = body.next().await {
+                        if let Ok(bytes) = chunk {
+                            seen.extend_from_slice(&bytes);
+                        }
+                    }
+                    assert!(
+                        seen.is_empty(),
+                        "{key:?} {encoded:?} {newline:?} {formatting} leaked {seen:?}"
+                    );
+                }
+                let mut body = sse_chunks(key, &wire).await;
+                let output = timeout(Duration::from_secs(1), async {
+                    let mut output = Vec::new();
+                    while let Some(chunk) = body.next().await {
+                        if let Ok(bytes) = chunk {
+                            output.extend_from_slice(&bytes);
+                        }
+                    }
+                    output
+                })
+                .await
+                .unwrap();
+                assert!(
+                    output.is_empty(),
+                    "{key:?} {encoded:?} {newline:?} leaked {output:?}"
+                );
+                let valid = format!("event: ping{newline}data: {{\"items\":[{newline}data: {{\"value\":\"ok\"}}]}}{newline}{newline}");
+                let mut body = sse_chunks(key, &valid).await;
+                let mut output = Vec::new();
+                while let Some(chunk) = body.next().await {
+                    output.extend_from_slice(&chunk.unwrap());
+                }
+                assert_eq!(output, valid.as_bytes(), "{key:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn short_credentials_do_not_match_sse_or_json_syntax() {
+        let wire = "event: ping\r\ndata: {\"data\":\"ok\"}\r\n\r\ndata: {\"type\":\"ping\"}\n\n";
+        for key in ["a", "data", "\"", ":", "{"] {
+            let mut body = sse_chunks(key, wire).await;
+            let mut output = Vec::new();
+            while let Some(chunk) = body.next().await {
+                output.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(output, wire.as_bytes());
+        }
+        let mut reflected = sse_chunks("a", "data: {\"text\":\"a\"}\n\n").await;
+        assert!(reflected.next().await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn complete_event_streams_without_waiting_for_eof() {
+        let event = Bytes::from_static(b"data: {\"type\":\"ping\"}\n\n");
+        let fake = Fake::once(DialResponse {
+            status: 200,
+            content_type: "text/event-stream".into(),
+            body: Box::pin(stream::iter([Ok(event.clone())]).chain(stream::pending())),
+        });
+        let mut body = relay_messages(DATA, &snapshot(), &POLICY, &fake, CancellationToken::new())
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        assert_eq!(
+            timeout(Duration::from_secs(1), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            event
+        );
+    }
+
+    #[tokio::test]
     async fn never_forwards_reflected_credentials_even_across_sse_chunks() {
         for (end, reflected) in [("myKey", true), ("myEvent", false)] {
             let fake = Fake::once(DialResponse {
@@ -1033,7 +1303,7 @@ pub(super) mod tests {
             assert_eq!(
                 output,
                 if reflected {
-                    b"data: ".as_slice()
+                    b"".as_slice()
                 } else {
                     b"data: DummyEvent"
                 }
@@ -1081,7 +1351,9 @@ pub(super) mod tests {
                 status: 200,
                 content_type: "text/event-stream".into(),
                 body: Box::pin(stream::iter([
-                    Ok(vec![0; AI_WIRE_BYTES].into()),
+                    Ok([vec![b'x'; AI_WIRE_BYTES - 2], b"\n\n".to_vec()]
+                        .concat()
+                        .into()),
                     Ok(Bytes::from_static(b"x")),
                 ])),
             });

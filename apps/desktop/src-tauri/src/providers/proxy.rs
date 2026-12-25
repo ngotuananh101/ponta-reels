@@ -1,6 +1,6 @@
 pub use super::egress::{RelayHeaders, RelayIncoming};
 use super::{
-    egress::{relay_messages_with_headers, EgressError, PinnedDialer, RelayPolicy},
+    egress::{relay_for_call, EgressError, PinnedDialer, RelayPolicy},
     probe::{failed_status, timeout_status, verified_status},
     ProbeOutcome, ProbeRunner, ProbeSnapshot, PROBE_DEADLINE,
 };
@@ -347,14 +347,16 @@ impl ProviderProxy {
                 on_probe_response: None,
             }
         };
-        let result = tokio::select! {
-            biased;
-            _ = call.caller.cancelled() => return Err(ProxyRelayError::AttemptDenied),
-            result = relay_messages_with_headers(
-                &incoming.body, &incoming.headers, &conn, &policy,
-                self.dial.as_ref(), call.signal.clone(),
-            ) => result,
-        };
+        let result = relay_for_call(
+            &incoming.body,
+            &incoming.headers,
+            &conn,
+            &policy,
+            self.dial.as_ref(),
+            call.signal.clone(),
+            &call.caller,
+        )
+        .await;
         if call.cancelled() {
             return Err(ProxyRelayError::AttemptDenied);
         }
@@ -612,6 +614,20 @@ mod tests {
         assert_eq!(run.completed(), 0);
         assert_eq!(run.edit_failure(), None);
     }
+    #[tokio::test]
+    async fn caller_cancelled_during_dns_never_dials() {
+        let caller = token();
+        let mut fake = Fake::default();
+        fake.cancel_on_resolve = Some(caller.clone());
+        let fake = Arc::new(fake);
+        let proxy = ProviderProxy::new(fake.clone());
+        let run = proxy.open_run(snapshot(), deadline(), token()).unwrap();
+        let result = proxy.relay(&run.capability, incoming(), caller).await;
+        assert_eq!(result.unwrap_err(), ProxyRelayError::AttemptDenied);
+        assert!(fake.requests.lock().unwrap().is_empty());
+        assert_eq!(run.completed(), 0);
+    }
+
     #[tokio::test]
     async fn dropping_attempt_interrupts_a_pending_stream() {
         let fake = Fake::once(DialResponse {

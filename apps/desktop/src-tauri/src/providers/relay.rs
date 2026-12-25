@@ -8,14 +8,23 @@ use axum::{
     extract::{Request, State},
     response::{IntoResponse, Response},
     routing::post,
-    Json, Router,
+    Extension, Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{future::BoxFuture, stream, StreamExt};
 use http::{header, HeaderMap, StatusCode};
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use serde_json::json;
-use std::{io, net::Ipv4Addr, sync::Arc};
-use tokio::{net::TcpListener, task::JoinHandle};
+use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpListener,
+    task::{JoinHandle, JoinSet},
+    time::{sleep_until, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 const PATH: &str = "/private/ai/messages";
@@ -64,12 +73,7 @@ impl RelayServer {
             shutdown: shutdown.clone(),
         });
         let app = Router::new().route(PATH, post(forward)).with_state(state);
-        let stop = shutdown.clone().cancelled_owned();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(stop)
-                .await
-        });
+        let task = tokio::spawn(serve(listener, app, shutdown.clone()));
         Ok(Self {
             port,
             capability,
@@ -90,6 +94,35 @@ impl Drop for RelayServer {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
+}
+
+async fn serve(listener: TcpListener, app: Router, shutdown: CancellationToken) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = connections.join_next(), if !connections.is_empty() => {},
+            accepted = listener.accept() => {
+                let (socket, _) = accepted?;
+                // One request per connection: the intake deadline starts at accept,
+                // not after parsing the headers. No deadline on the outgoing SSE here.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let service = TowerToHyperService::new(app.clone().layer(Extension(deadline)));
+                connections.spawn(async move {
+                    let _ = http1::Builder::new()
+                        .keep_alive(false)
+                        .max_buf_size(16_384)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(5))
+                        .serve_connection(TokioIo::new(socket), service)
+                        .await;
+                });
+            }
+        }
+    }
+    connections.shutdown().await;
+    Ok(())
 }
 
 fn authorized(headers: &HeaderMap, expected: &str) -> bool {
@@ -124,7 +157,11 @@ fn too_large() -> Response {
     error(StatusCode::PAYLOAD_TOO_LARGE, "TOO_LARGE")
 }
 
-async fn forward(State(state): State<Arc<RelayState>>, request: Request) -> Response {
+async fn forward(
+    State(state): State<Arc<RelayState>>,
+    Extension(deadline): Extension<Instant>,
+    request: Request,
+) -> Response {
     let headers = request.headers();
     if !authorized(headers, &state.capability) {
         return denied();
@@ -148,6 +185,7 @@ async fn forward(State(state): State<Arc<RelayState>>, request: Request) -> Resp
     let body = tokio::select! {
         biased;
         _ = caller.cancelled() => return denied(),
+        _ = sleep_until(deadline) => return error(StatusCode::REQUEST_TIMEOUT, "REQUEST_TIMEOUT"),
         result = to_bytes(request.into_body(), AI_WIRE_BYTES) => match result {
             Ok(data) => data.to_vec(),
             Err(_) => return too_large(),
@@ -170,7 +208,8 @@ async fn forward(State(state): State<Arc<RelayState>>, request: Request) -> Resp
         }
         Ok(response) => response,
     };
-    // Disconnects must cancel the handler even after headers have been sent.
+    // During SSE, watch the socket for a peer FIN rather than cancelling when an
+    // idle client finishes sending its half of the connection.
     let (parts, body) = response.into_parts();
     let stream = stream::try_unfold(
         (guard, caller, body.into_data_stream()),
@@ -201,6 +240,120 @@ mod tests {
 
     fn client() -> Client {
         Client::builder().no_proxy().build().unwrap()
+    }
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::{timeout, Duration},
+    };
+
+    async fn intake_server(shutdown: &CancellationToken) -> RelayServer {
+        RelayServer::start(
+            "A".repeat(43),
+            Arc::new(|_, _| Box::pin(async { Ok(Response::new(Body::from("unexpected"))) })),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap()
+    }
+    async fn partial_request(server: &RelayServer, end: &str) -> TcpStream {
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port))
+            .await
+            .unwrap();
+        let wire=format!("POST /private/ai/messages HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nConnection: close\r\n{end}",server.capability);
+        socket.write_all(wire.as_bytes()).await.unwrap();
+        socket
+    }
+    async fn expect_rejected(mut socket: TcpStream, within: u64) {
+        let mut out = Vec::new();
+        let result = timeout(Duration::from_secs(within), socket.read_to_end(&mut out))
+            .await
+            .expect("intake did not stop");
+        if let Err(err) = result {
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        }
+        assert!(
+            out.is_empty() || out.starts_with(b"HTTP/1.1 4"),
+            "request reached handler"
+        );
+    }
+    #[tokio::test]
+    async fn valid_headers_and_body_forward_with_extra_whitespace() {
+        let shutdown = CancellationToken::new();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = seen.clone();
+        let server = RelayServer::start(
+            "A".repeat(43),
+            Arc::new(move |incoming, _| {
+                assert_eq!(incoming.body, DATA);
+                assert_eq!(incoming.headers.anthropic_beta.as_deref(), Some("feature"));
+                counter.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(Response::new(Body::from("ok"))) })
+            }),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port))
+            .await
+            .unwrap();
+        let wire = format!(
+            "POST /private/ai/messages HTTP/1.1\r\nHost: localhost\r\nAuthorization:  Bearer {}\r\nContent-Type:  application/json\r\nAnthropic-Beta: feature\r\nContent-Length: {}\r\n\r\n{}",
+            server.capability, DATA.len(), String::from_utf8_lossy(DATA)
+        );
+        socket.write_all(wire.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(1), socket.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        let text = String::from_utf8(response).unwrap();
+        let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("transfer-encoding: chunked"), "{headers}");
+        assert_eq!(body, "2\r\nok\r\n0\r\n\r\n", "{headers:?}");
+        shutdown.cancel();
+        server.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_headers_rejected_before_handler() {
+        let shutdown = CancellationToken::new();
+        let server = intake_server(&shutdown).await;
+        let socket =
+            partial_request(&server, &format!("X-Pad: {}\r\n\r\n", "x".repeat(16384))).await;
+        expect_rejected(socket, 2).await;
+        shutdown.cancel();
+        server.wait().await.unwrap();
+    }
+    #[tokio::test]
+    async fn incomplete_headers_and_body_expire_during_intake() {
+        let shutdown = CancellationToken::new();
+        let server = intake_server(&shutdown).await;
+        let head = partial_request(&server, "X-Pad: incomplete").await;
+        let body = partial_request(&server, "Content-Length: 4\r\n\r\n{").await;
+        tokio::join!(expect_rejected(head, 7), expect_rejected(body, 12));
+        shutdown.cancel();
+        server.wait().await.unwrap();
+    }
+    #[tokio::test]
+    async fn shutdown_interrupts_incomplete_headers_and_body() {
+        let shutdown = CancellationToken::new();
+        let server = intake_server(&shutdown).await;
+        let head = partial_request(&server, "X-Pad: incomplete").await;
+        let body = partial_request(&server, "Content-Length: 4\r\n\r\n{").await;
+        tokio::task::yield_now().await;
+        shutdown.cancel();
+        timeout(Duration::from_secs(1), server.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::join!(expect_rejected(head, 1), expect_rejected(body, 1));
     }
     #[tokio::test]
     async fn separate_ports_forward_only_matching_bearer_and_json() {

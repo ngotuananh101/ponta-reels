@@ -21,6 +21,8 @@ bytes = "1"
 futures-util = "0.3"
 hex = "0.4"
 http = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 infer = "0.19"
 ipnet = "2"
 keyring = { version = "3", features = ["windows-native", "sync-secret-service", "crypto-rust"] }
