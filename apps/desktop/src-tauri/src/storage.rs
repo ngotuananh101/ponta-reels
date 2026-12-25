@@ -340,6 +340,17 @@ impl BlobStore {
     /// `.pending-*` temp files) are ignored. Returns the number of deleted
     /// blobs.
     pub fn gc(&self, referenced: &HashSet<String>) -> AppResult<usize> {
+        // A missing root is a no-op without creating anything; a symlinked or
+        // reparse-point root is refused before `read_dir` so it is never
+        // traversed. `symlink_metadata` does not follow the link.
+        match fs::symlink_metadata(&self.root) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(_) => return Err(internal_error()),
+            Ok(_) => {}
+        }
+        if !is_real_dir(&self.root) {
+            return Err(internal_error());
+        }
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -1587,5 +1598,49 @@ mod tests {
         for one in ones {
             assert!(!blob_path(&store, &one.sha256).exists());
         }
+    }
+
+    /// A root swapped for a symlink/reparse point after construction must
+    /// never be traversed by gc, even via the public `root` field.
+    #[test]
+    fn gc_refuses_a_symlinked_root_and_leaves_external_fixture_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("blobs");
+        let store = BlobStore::new(&root).unwrap();
+        let _ = store.put(b"local").unwrap();
+
+        // External fixture that looks like a valid blob store: a valid shard
+        // dir holding an unreferenced 64-hex-named blob file.
+        let fixture = tempfile::tempdir().unwrap();
+        let external_sha = "ab".repeat(32); // 64 hex chars
+        let external_shard = fixture.path().join(&external_sha[..2]);
+        fs::create_dir(&external_shard).unwrap();
+        let external_blob = external_shard.join(&external_sha);
+        fs::write(&external_blob, b"external-bytes").unwrap();
+        let external_next_shard = fixture.path().join("cd");
+        fs::create_dir(&external_next_shard).unwrap();
+        let external_next_blob = external_next_shard.join("cd".repeat(32));
+        fs::write(&external_next_blob, b"more-external").unwrap();
+
+        // Replace the store root with a symlink to the fixture.
+        fs::remove_dir_all(&root).unwrap();
+        make_symlink_dir(fixture.path(), &root);
+        assert!(fs::symlink_metadata(&root).unwrap().file_type().is_symlink());
+
+        let err = store.gc(&HashSet::new()).unwrap_err();
+        assert_eq!(err.code, "INTERNAL", "symlinked root must be rejected");
+        assert_eq!(err.message, "Storage error");
+        assert!(external_blob.is_file(), "external fixture blob must be untouched");
+        assert!(external_next_blob.is_file(), "external fixture shard untouched");
+        assert_eq!(fs::read(&external_blob).unwrap(), b"external-bytes");
+        assert!(external_shard.is_dir());
+        assert!(external_next_shard.is_dir());
+        assert!(fs::symlink_metadata(&root).unwrap().file_type().is_symlink());
+
+        // gc never creates a missing root either
+        let missing_root = dir.path().join("gone-blobs");
+        let missing_store = BlobStore { root: missing_root.clone() };
+        assert_eq!(missing_store.gc(&HashSet::new()).unwrap(), 0);
+        assert!(!missing_root.exists(), "gc must not create the root");
     }
 }
