@@ -17,6 +17,7 @@ pub type ProbeOutcome = ProbeStatus;
 ///
 /// The raw secret is held in [`Zeroizing`] and never appears in `Debug`
 /// output, errors, or serialized settings.
+#[derive(Clone)]
 pub struct ProbeSnapshot {
     pub id: String,
     pub kind: ProviderKind,

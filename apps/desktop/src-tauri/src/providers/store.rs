@@ -6,7 +6,7 @@ use super::{
     secrets::{open_secret, seal_secret, SecretKey},
 };
 use crate::contracts::{
-    normalize_gateway_base, validate_label, validate_model, validate_secret, AuthHeader,
+    validate_label, validate_model, validate_secret, AuthHeader,
     CreateProvider, ProbeStatus, ProviderChoice, ProviderKind, ProviderPatch, ProviderSettings,
     CLAUDE_ORIGIN,
 };
@@ -237,7 +237,7 @@ fn resolve_update(row: &ProviderRow, patch: ProviderPatch) -> AppResult<Resolved
     }
     let base_url = match raw_base {
         Some(raw) => Some(
-            normalize_gateway_base(&raw)
+            super::egress::checked_gateway_base(&raw)
                 .map_err(|_| invalid_field("baseUrl", "PUBLIC_HTTPS_REQUIRED"))?,
         ),
         None => None,
@@ -349,7 +349,7 @@ impl ProviderService {
                     .base_url
                     .as_deref()
                     .ok_or_else(|| invalid_field("baseUrl", "INVALID_CONNECTION"))?;
-                let base = normalize_gateway_base(raw)
+                let base = super::egress::checked_gateway_base(raw)
                     .map_err(|_| invalid_field("baseUrl", "PUBLIC_HTTPS_REQUIRED"))?;
                 (Some(base), input.auth_header.unwrap_or(AuthHeader::XApiKey))
             }
@@ -743,6 +743,24 @@ mod tests {
         assert_eq!(err.fields.unwrap()["authHeader"], "INVALID_AUTH");
         assert!(h.service.list_providers().unwrap().is_empty());
         assert!(h.service.list_choices().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gateway_creation_and_updates_require_public_hosts_without_dns() {
+        let h = harness();
+        let mut public = gateway_create();
+        public.base_url = Some("https://8.8.8.8/x".into());
+        let created = h.service.create_provider(public).unwrap();
+        for url in ["https://localhost", "https://host.local", "https://10.0.0.1"] {
+            let mut input = gateway_create();
+            input.base_url = Some(url.into());
+            let err = h.service.create_provider(input).unwrap_err();
+            assert_eq!(err.fields.unwrap()["baseUrl"], "PUBLIC_HTTPS_REQUIRED");
+            let change = patch(json!({"baseUrl":url,"secret":SECRET}));
+            let err = h.service.update_provider(&created.id, change).unwrap_err();
+            assert_eq!(err.fields.unwrap()["baseUrl"], "PUBLIC_HTTPS_REQUIRED");
+        }
+        assert_eq!(h.service.get_provider(&created.id).unwrap().base_url, created.base_url);
     }
 
     #[tokio::test]
