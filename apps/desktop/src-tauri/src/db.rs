@@ -12,6 +12,16 @@ fn db_error(_err: rusqlite::Error) -> AppError {
     AppError::new("INTERNAL", "Database error")
 }
 
+impl From<rusqlite::Error> for AppError {
+    fn from(err: rusqlite::Error) -> Self {
+        db_error(err)
+    }
+}
+
+pub fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
