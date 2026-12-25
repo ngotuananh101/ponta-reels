@@ -1,5 +1,6 @@
 extern crate self as ponta_studio;
 
+pub mod db;
 pub mod error;
 pub use error::{AppError, AppResult};
 
