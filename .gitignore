@@ -9,3 +9,8 @@ coverage/
 .superpowers/
 .hyperframes/
 renders/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/resources/
+apps/desktop/src-tauri/gen/
+apps/desktop/ui/dist/
+apps/desktop/sidecars/
