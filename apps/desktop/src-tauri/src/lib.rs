@@ -5,6 +5,7 @@ pub mod contracts;
 pub mod db;
 pub mod error;
 pub mod projects;
+pub mod providers;
 pub mod storage;
 pub use error::{AppError, AppResult};
 
