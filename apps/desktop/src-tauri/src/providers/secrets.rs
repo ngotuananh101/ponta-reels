@@ -209,6 +209,23 @@ fn decode_key(encoded: &str) -> AppResult<[u8; KEY_BYTES]> {
     Ok(key)
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum KeyringLookup {
+    Absent,
+}
+
+/// Classifies a keyring lookup error: `NoEntry` is reported as absent,
+/// existing malformed/ambiguous credentials fail closed as
+/// `KEY_STORE_INVALID`, and other (transient backend) failures map to
+/// `KEY_STORE_UNAVAILABLE`.
+fn keyring_error_class(err: keyring::Error) -> AppResult<KeyringLookup> {
+    match err {
+        keyring::Error::NoEntry => Ok(KeyringLookup::Absent),
+        keyring::Error::BadEncoding(_) | keyring::Error::Ambiguous(_) => Err(key_store_invalid()),
+        _ => Err(key_store_unavailable()),
+    }
+}
+
 /// OS keychain backed store (`keyring`: Linux Secret Service, Windows Credential Manager).
 pub struct KeychainStore;
 
@@ -218,18 +235,19 @@ impl KeyStore for KeychainStore {
             .map_err(|_| key_store_unavailable())?;
         match entry.get_password() {
             Ok(stored) => decode_key(&stored),
-            Err(keyring::Error::NoEntry) => {
-                let key = random_key();
-                let encoded = Zeroizing::new(
-                    base64::engine::general_purpose::STANDARD.encode(key.as_ref()),
-                );
-                entry
-                    .set_password(&encoded)
-                    .map_err(|_| key_store_unavailable())?;
-                Ok(*key)
-            }
-            // Never overwrite unreadable or inaccessible keychain entries.
-            Err(_) => Err(key_store_unavailable()),
+            Err(err) => match keyring_error_class(err) {
+                Ok(KeyringLookup::Absent) => {
+                    let key = random_key();
+                    let encoded = Zeroizing::new(
+                        base64::engine::general_purpose::STANDARD.encode(key.as_ref()),
+                    );
+                    entry
+                        .set_password(&encoded)
+                        .map_err(|_| key_store_unavailable())?;
+                    Ok(*key)
+                }
+                Err(err) => Err(err),
+            },
         }
     }
 
@@ -238,8 +256,10 @@ impl KeyStore for KeychainStore {
             .map_err(|_| key_store_unavailable())?;
         match entry.get_password() {
             Ok(stored) => decode_key(&stored).map(Some),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(key_store_unavailable()),
+            Err(err) => match keyring_error_class(err) {
+                Ok(KeyringLookup::Absent) => Ok(None),
+                Err(err) => Err(err),
+            },
         }
     }
 }
@@ -360,6 +380,40 @@ fn read_existing_marker(path: &Path) -> AppResult<Option<KeySource>> {
 }
 
 impl FileKeyStore {
+    fn load_or_create_with_completion<W>(&self, complete: W) -> AppResult<[u8; 32]>
+    where
+        W: FnOnce(&Path, &mut fs::File, &str) -> AppResult<()>,
+    {
+        if let Some(key) = Self::read_existing(&self.path)? {
+            return Ok(key);
+        }
+        Self::ensure_parent(&self.path)?;
+        let key = random_key();
+        let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(key.as_ref()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&self.path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Lost a creation race: reload whatever is on disk.
+                return Self::read_existing(&self.path)?
+                    .ok_or_else(key_store_invalid);
+            }
+            Err(_) => return Err(key_store_unavailable()),
+        };
+        if let Err(err) = complete(&self.path, &mut file, &encoded) {
+            drop(file);
+            let _ = fs::remove_file(&self.path);
+            return Err(err);
+        }
+        Ok(*key)
+    }
+
     fn read_existing(path: &Path) -> AppResult<Option<[u8; KEY_BYTES]>> {
         let mut file = match open_existing_regular(path)? {
             Some(file) => file,
@@ -380,9 +434,21 @@ impl FileKeyStore {
         Ok(())
     }
 
+    fn clear_stale_marker_temp(tmp: &Path) -> AppResult<()> {
+        match fs::symlink_metadata(tmp) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                Err(key_store_unavailable())
+            }
+            Ok(_) => fs::remove_file(tmp).map_err(|_| key_store_unavailable()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(key_store_unavailable()),
+        }
+    }
+
     fn write_marker_atomic(&self, marker: &Path, content: &str) -> AppResult<()> {
         Self::ensure_parent(marker)?;
         let tmp = marker_temp_path(marker);
+        Self::clear_stale_marker_temp(&tmp)?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -470,50 +536,31 @@ fn acquire_selection_lock(path: &Path) -> AppResult<SelectionLock> {
     Ok(SelectionLock(file))
 }
 
+fn complete_key_file(_path: &Path, file: &mut fs::File, encoded: &str) -> AppResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| key_store_unavailable())?;
+        let mode = file
+            .metadata()
+            .map_err(|_| key_store_unavailable())?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o600 {
+            return Err(key_store_unavailable());
+        }
+    }
+    file.write_all(encoded.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_all())
+        .map_err(|_| key_store_unavailable())
+}
+
 impl KeyStore for FileKeyStore {
     fn load_or_create(&self) -> AppResult<[u8; 32]> {
-        if let Some(key) = Self::read_existing(&self.path)? {
-            return Ok(key);
-        }
-        Self::ensure_parent(&self.path)?;
-        let key = random_key();
-        let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(key.as_ref()));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = match options.open(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Lost a creation race: reload whatever is on disk.
-                return Self::read_existing(&self.path)?
-                    .ok_or_else(key_store_invalid);
-            }
-            Err(_) => return Err(key_store_unavailable()),
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|_| key_store_unavailable())?;
-            let mode = file
-                .metadata()
-                .map_err(|_| key_store_unavailable())?
-                .permissions()
-                .mode()
-                & 0o777;
-            if mode != 0o600 {
-                return Err(key_store_unavailable());
-            }
-        }
-        file.write_all(encoded.as_bytes())
-            .and_then(|_| file.write_all(b"\n"))
-            .and_then(|_| file.sync_all())
-            .map_err(|_| key_store_unavailable())?;
-        Ok(*key)
+        self.load_or_create_with_completion(complete_key_file)
     }
 
     fn load_existing(&self) -> AppResult<Option<[u8; 32]>> {
@@ -1176,7 +1223,6 @@ mod tests {
                 fs::read_to_string(selection_marker_path(&key_path)).unwrap(),
                 "keychain\n"
             );
-    
         }
     }
 
@@ -1417,6 +1463,139 @@ mod tests {
         assert_eq!(*reloaded.key, [6u8; 32]);
         assert_eq!(
             fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn keyring_error_classification_maps_existing_invalid_material() {
+        let io = || std::io::Error::other("backend down");
+        assert_eq!(
+            keyring_error_class(keyring::Error::BadEncoding(vec![0xff, 0xfe])).unwrap_err().code,
+            "KEY_STORE_INVALID"
+        );
+        assert_eq!(
+            keyring_error_class(keyring::Error::Ambiguous(Vec::new()))
+                .unwrap_err()
+                .code,
+            "KEY_STORE_INVALID"
+        );
+        assert_eq!(
+            keyring_error_class(keyring::Error::PlatformFailure(Box::new(io())))
+                .unwrap_err()
+                .code,
+            "KEY_STORE_UNAVAILABLE"
+        );
+        assert_eq!(
+            keyring_error_class(keyring::Error::NoStorageAccess(Box::new(io())))
+                .unwrap_err()
+                .code,
+            "KEY_STORE_UNAVAILABLE"
+        );
+        assert_eq!(
+            keyring_error_class(keyring::Error::NoEntry).unwrap(),
+            KeyringLookup::Absent
+        );
+    }
+
+    #[test]
+    fn stale_marker_temp_file_is_cleared_and_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        let marker = selection_marker_path(&key_path);
+        let stale_tmp = marker_temp_path(&marker);
+        fs::write(&stale_tmp, b"partial").unwrap();
+        let loaded = load_key_with(
+            &MemoryKeyStore::new(key(71)),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap();
+        assert!(!loaded.fallback);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "keychain\n");
+        assert!(!stale_tmp.exists(), "stale temp must be cleared");
+
+        // First attempt after a stale temp left by a failed marker write self-heals.
+        let dir2 = tempfile::tempdir().unwrap();
+        let key_path2 = dir2.path().join("provider-secret-key");
+        let marker2 = selection_marker_path(&key_path2);
+        let stale_tmp2 = marker_temp_path(&marker2);
+        fs::write(&stale_tmp2, b"partial").unwrap();
+        let loaded2 = load_key_with(
+            &MemoryKeyStore::failing(),
+            &FileKeyStore { path: key_path2.clone() },
+        )
+        .unwrap();
+        assert!(loaded2.fallback);
+        assert_eq!(fs::read_to_string(&marker2).unwrap(), "file\n");
+        assert!(!stale_tmp2.exists());
+        let reloaded = load_key_with(
+            &MemoryKeyStore::new(key(72)),
+            &FileKeyStore { path: key_path2.clone() },
+        )
+        .unwrap();
+        assert_eq!(*reloaded.key, *loaded2.key);
+        assert!(reloaded.fallback);
+    }
+
+    #[test]
+    fn unsafe_stale_marker_temp_path_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        let marker = selection_marker_path(&key_path);
+        let tmp = marker_temp_path(&marker);
+        fs::create_dir(&tmp).unwrap();
+        let err = load_key_with(
+            &MemoryKeyStore::new(key(73)),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "KEY_STORE_UNAVAILABLE");
+        assert!(!marker.exists());
+        assert!(!key_path.exists());
+        assert!(tmp.is_dir(), "unsafe temp path must not be removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_marker_temp_is_rejected_without_following() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        let marker = selection_marker_path(&key_path);
+        let tmp = marker_temp_path(&marker);
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "keep me\n").unwrap();
+        symlink(&victim, &tmp).unwrap();
+        let err = load_key_with(
+            &MemoryKeyStore::new(key(74)),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "KEY_STORE_UNAVAILABLE");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me\n");
+        assert!(fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_or_create_failure_after_create_removes_empty_key_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("provider-secret-key");
+        let store = FileKeyStore { path: target.clone() };
+        // Exercise the production create path with a completion failure injected
+        // at the mode/write step: the partial file must be removed so retry works.
+        let err = store
+            .load_or_create_with_completion(|_path, _file, _encoded| Err(key_store_unavailable()))
+            .unwrap_err();
+        assert_eq!(err.code, "KEY_STORE_UNAVAILABLE");
+        assert!(!target.exists(), "failed creation must not leave empty key file");
+
+        let key = store.load_or_create().unwrap();
+        assert_eq!(store.load_or_create().unwrap(), key);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o600
         );
     }
