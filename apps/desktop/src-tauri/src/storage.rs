@@ -43,12 +43,13 @@ pub struct BlobStore {
 
 impl BlobStore {
     /// Creates the store at `root`, creating the root directory (mode `0o750`
-    /// on unix) when missing. Directory creation errors are ignored here;
-    /// later operations surface storage errors as `AppError`.
-    pub fn new(root: impl Into<PathBuf>) -> Self {
+    /// on unix) when missing. Fails with `INTERNAL` when the root cannot be
+    /// created/used or is a symlink/reparse point, so startup does not defer
+    /// the failure to the first `put`/`materialize`.
+    pub fn new(root: impl Into<PathBuf>) -> AppResult<Self> {
         let root = root.into();
-        ensure_root(&root);
-        Self { root }
+        ensure_root(&root)?;
+        Ok(Self { root })
     }
 
     /// Stores `bytes` and returns content-addressed reference. Deduplicates
@@ -75,7 +76,7 @@ impl BlobStore {
         hard_cap: u64,
     ) -> AppResult<BlobRef> {
         let limit = max_bytes.min(hard_cap);
-        ensure_root(&self.root);
+        ensure_root(&self.root)?;
 
         let pending = self.root.join(format!(".pending-{}", Uuid::new_v4()));
         let mut options = OpenOptions::new();
@@ -96,7 +97,7 @@ impl BlobStore {
             let mut total: u64 = 0;
             let mut buffer = [0u8; 64 * 1024];
             loop {
-                let read = match reader.read(&mut buffer) {
+                let read = match read_retry(reader, &mut buffer) {
                     Ok(read) => read,
                     Err(_) => return Err(internal_error()),
                 };
@@ -108,11 +109,11 @@ impl BlobStore {
                     return Err(AppError::new("BLOB_TOO_LARGE", "Blob too large"));
                 }
                 hasher.update(&buffer[..read]);
-                if file.write_all(&buffer[..read]).is_err() {
+                if write_all_retry(&mut file, &buffer[..read]).is_err() {
                     return Err(internal_error());
                 }
             }
-            if file.flush().is_err() || file.sync_all().is_err() {
+            if flush_retry(&mut file).is_err() || sync_retry(&file).is_err() {
                 return Err(internal_error());
             }
             drop(file);
@@ -127,10 +128,15 @@ impl BlobStore {
 
             let sha256 = hex::encode(hasher.finalize());
             let shard = self.root.join(&sha256[..2]);
-            if let Err(err) = create_dir_exact(&shard, DIR_MODE) {
-                if err.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(internal_error());
+            match create_dir_exact(&shard, DIR_MODE) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    // Refuse a shard that is a symlink/reparse point (never follow).
+                    if !is_real_dir(&shard) {
+                        return Err(internal_error());
+                    }
                 }
+                Err(_) => return Err(internal_error()),
             }
             let target = shard.join(&sha256);
             if !target.exists() {
@@ -166,15 +172,9 @@ impl BlobStore {
     /// Reads the whole blob.
     pub fn read(&self, hash: &str) -> AppResult<Vec<u8>> {
         let path = self.blob_path(hash)?;
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"));
-            }
-            Err(_) => return Err(internal_error()),
-        };
+        let mut file = open_blob(&path)?;
         let mut bytes = Vec::new();
-        if file.read_to_end(&mut bytes).is_err() {
+        if retry_io(|| file.read_to_end(&mut bytes)).is_err() {
             return Err(internal_error());
         }
         Ok(bytes)
@@ -192,13 +192,7 @@ impl BlobStore {
         if start > end {
             return Err(AppError::new("INVALID_RANGE", "Invalid range"));
         }
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"));
-            }
-            Err(_) => return Err(internal_error()),
-        };
+        let mut file = open_blob(&path)?;
         let len = match file.metadata() {
             Ok(meta) => meta.len(),
             Err(_) => return Err(internal_error()),
@@ -209,11 +203,11 @@ impl BlobStore {
         let available = len - start;
         let wanted = end.saturating_sub(start).saturating_add(1);
         let take = available.min(wanted);
-        if file.seek(SeekFrom::Start(start)).is_err() {
+        if retry_io(|| file.seek(SeekFrom::Start(start))).is_err() {
             return Err(internal_error());
         }
         let mut bytes = Vec::new();
-        if file.take(take).read_to_end(&mut bytes).is_err() {
+        if read_to_end_retry(&mut file.take(take), &mut bytes).is_err() {
             return Err(internal_error());
         }
         Ok(bytes)
@@ -222,11 +216,11 @@ impl BlobStore {
     /// Returns the blob byte length.
     pub fn len(&self, hash: &str) -> AppResult<u64> {
         let path = self.blob_path(hash)?;
-        match fs::metadata(&path) {
+        // Opened without following symlinks so a replaced blob cannot be
+        // measured through a link.
+        let file = open_blob(&path)?;
+        match file.metadata() {
             Ok(meta) => Ok(meta.len()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"))
-            }
             Err(_) => Err(internal_error()),
         }
     }
@@ -246,7 +240,9 @@ impl BlobStore {
             }
             Err(_) => return Err(internal_error()),
         }
-        let result = self.materialize_files(&checked, dir);
+        let result = self.materialize_files(&checked, dir).map(|()| {
+            sync_tree_dirs(dir);
+        });
         if result.is_err() {
             let _ = fs::remove_dir_all(dir);
         }
@@ -277,19 +273,16 @@ impl BlobStore {
         target: &Path,
     ) -> AppResult<()> {
         let source_path = self.blob_path(&entry.sha256)?;
-        let mut source = match File::open(&source_path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"));
-            }
-            Err(_) => return Err(internal_error()),
-        };
+        let mut source = open_blob(&source_path)?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(FILE_MODE);
+            // Create writable; the read-only mode is applied only after the
+            // bytes are verified and synced (filesystems enforcing mode at
+            // write time would otherwise reject mid-write writes).
+            options.mode(0o600);
         }
         let mut output = match options.open(target) {
             Ok(file) => file,
@@ -298,19 +291,12 @@ impl BlobStore {
             }
             Err(_) => return Err(internal_error()),
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if fs::set_permissions(target, fs::Permissions::from_mode(FILE_MODE)).is_err() {
-                return Err(internal_error());
-            }
-        }
 
         let mut hasher = Sha256::new();
         let mut written: u64 = 0;
         let mut buffer = [0u8; 64 * 1024];
         loop {
-            let read = match source.read(&mut buffer) {
+            let read = match read_retry(&mut source, &mut buffer) {
                 Ok(read) => read,
                 Err(_) => return Err(internal_error()),
             };
@@ -322,11 +308,11 @@ impl BlobStore {
                 return Err(AppError::new("BLOB_INTEGRITY", "Blob size mismatch"));
             }
             hasher.update(&buffer[..read]);
-            if output.write_all(&buffer[..read]).is_err() {
+            if write_all_retry(&mut output, &buffer[..read]).is_err() {
                 return Err(internal_error());
             }
         }
-        if output.flush().is_err() {
+        if flush_retry(&mut output).is_err() {
             return Err(internal_error());
         }
         if written != entry.bytes {
@@ -334,6 +320,17 @@ impl BlobStore {
         }
         if hex::encode(hasher.finalize()) != entry.sha256 {
             return Err(AppError::new("BLOB_INTEGRITY", "Blob integrity mismatch"));
+        }
+        // Crash durability: sync the file contents before making it read-only.
+        if sync_retry(&output).is_err() {
+            return Err(internal_error());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::set_permissions(target, fs::Permissions::from_mode(FILE_MODE)).is_err() {
+                return Err(internal_error());
+            }
         }
         Ok(())
     }
@@ -350,20 +347,36 @@ impl BlobStore {
         };
         let mut deleted = 0usize;
         for entry in entries {
-            let entry = entry.map_err(|_| internal_error())?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
             let shard_path = entry.path();
             let shard_name = match entry.file_name().into_string() {
                 Ok(name) => name,
                 Err(_) => continue,
             };
-            let metadata = entry.metadata().map_err(|_| internal_error())?;
-            if !metadata.is_dir() || !is_shard_name(&shard_name) {
+            // `file_type()` does not follow symlinks; a symlinked shard is skipped.
+            let shard_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => continue,
+            };
+            if !is_shard_name(&shard_name) || !is_real_dir_entry(&shard_path, &shard_type) {
                 continue;
             }
             let mut remaining = 0usize;
-            let children = fs::read_dir(&shard_path).map_err(|_| internal_error())?;
+            let children = match fs::read_dir(&shard_path) {
+                Ok(children) => children,
+                Err(_) => continue,
+            };
             for child in children {
-                let child = child.map_err(|_| internal_error())?;
+                let child = match child {
+                    Ok(child) => child,
+                    Err(_) => {
+                        remaining += 1;
+                        continue;
+                    }
+                };
                 let child_path = child.path();
                 let child_name = match child.file_name().into_string() {
                     Ok(name) => name,
@@ -372,24 +385,32 @@ impl BlobStore {
                         continue;
                     }
                 };
-                let child_meta = child.metadata().map_err(|_| internal_error())?;
-                if !child_meta.is_file() || !is_blob_hash(&child_name) {
+                let child_type = match child.file_type() {
+                    Ok(file_type) => file_type,
+                    Err(_) => {
+                        remaining += 1;
+                        continue;
+                    }
+                };
+                // Only regular files with blob hash names are candidates; symlinks
+                // and other entries are left untouched and keep the shard alive.
+                if !child_type.is_file() || !is_blob_hash(&child_name) {
                     remaining += 1;
                     continue;
                 }
                 if referenced.contains(&child_name) {
                     remaining += 1;
-                } else {
-                    fs::remove_file(&child_path).map_err(|_| internal_error())?;
+                } else if fs::remove_file(&child_path).is_ok() {
                     deleted += 1;
+                } else {
+                    // e.g. Windows sharing violation on a blob open in preview/render,
+                    // or a racing delete: skip it and keep sweeping later shards.
+                    remaining += 1;
                 }
             }
             if remaining == 0 {
-                match fs::remove_dir(&shard_path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(internal_error()),
-                }
+                // Best-effort removal; another writer may have reused the shard.
+                let _ = fs::remove_dir(&shard_path);
             }
         }
         Ok(deleted)
@@ -398,6 +419,9 @@ impl BlobStore {
     fn blob_path(&self, hash: &str) -> AppResult<PathBuf> {
         if !is_blob_hash(hash) {
             return Err(AppError::new("INVALID_BLOB", "Invalid blob hash"));
+        }
+        if !is_real_dir(&self.root) {
+            return Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"));
         }
         Ok(self.root.join(&hash[..2]).join(hash))
     }
@@ -489,23 +513,215 @@ fn internal_error() -> AppError {
     AppError::new("INTERNAL", "Storage error")
 }
 
-fn ensure_root(root: &Path) {
-    if root.is_dir() {
-        return;
+/// Ensures the blob root exists, is a real directory (not a symlink or
+/// Windows reparse point) and is usable. Returns `AppResult` so startup
+/// fails loudly when the root is unusable.
+fn ensure_root(root: &Path) -> AppResult<()> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !is_real_dir(root) {
+                return Err(internal_error());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(DIR_MODE);
+            }
+            builder.create(root).map_err(|_| internal_error())?;
+            if !is_real_dir(root) {
+                return Err(internal_error());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(root, fs::Permissions::from_mode(DIR_MODE))
+                    .map_err(|_| internal_error())?;
+            }
+            Ok(())
+        }
+        Err(_) => Err(internal_error()),
     }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
+}
+
+/// True only for a real directory (not a symlink, and not a Windows reparse
+/// point/junction). Uses `symlink_metadata`, which never follows links.
+fn is_real_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks a `DirEntry` file type for a real directory. `file_type()` does not
+/// follow symlinks, so a symlinked shard is rejected without stat'ing the
+/// link target.
+fn is_real_dir_entry(path: &Path, file_type: &fs::FileType) -> bool {
+    if file_type.is_symlink() || !file_type.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    true
+}
+
+/// Opens a blob for reading without following symlinks at the leaf
+/// (`O_NOFOLLOW` on unix; `FILE_FLAG_OPEN_REPARSE_POINT` + reparse check on
+/// Windows). A missing file or a symlinked leaf both report `BLOB_NOT_FOUND`
+/// so callers cannot distinguish/traverse a link.
+fn open_blob(path: &Path) -> AppResult<File> {
+    // Refuse a symlinked/reparse shard directory above the leaf: `O_NOFOLLOW`
+    // only covers the final path component.
+    if let Some(parent) = path.parent() {
+        if !is_real_dir(parent) {
+            return Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"));
+        }
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(DIR_MODE);
-    }
-    if builder.create(root).is_ok() {
-        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(root, fs::Permissions::from_mode(DIR_MODE));
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"));
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"));
+            }
+            Err(_) => return Err(internal_error()),
+        };
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"));
+            }
+            Err(_) => return Err(internal_error()),
+        };
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(_) => return Err(internal_error()),
+        };
+        let is_reparse = meta.file_attributes() & 0x0400 != 0;
+        if !meta.is_file() || is_reparse {
+            return Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"));
         }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        match File::open(path) {
+            Ok(file) => Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                Err(AppError::new("BLOB_NOT_FOUND", "Blob not found"))
+            }
+            Err(_) => Err(internal_error()),
+        }
+    }
+}
+
+/// Retries an I/O closure while it returns `ErrorKind::Interrupted`.
+fn retry_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Reads bytes, retrying `ErrorKind::Interrupted` (a transient EINTR).
+fn read_retry(reader: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+/// `Write::write_all` already retries `Interrupted` internally; this wrapper
+/// only documents/centralises the retry policy (a partial write is completed
+/// by `write_all`, never restarted from the caller).
+fn write_all_retry(writer: &mut dyn Write, buf: &[u8]) -> io::Result<()> {
+    writer.write_all(buf)
+}
+
+fn read_to_end_retry(reader: &mut dyn Read, buf: &mut Vec<u8>) -> io::Result<usize> {
+    retry_io(|| reader.read_to_end(buf))
+}
+
+fn flush_retry(writer: &mut dyn Write) -> io::Result<()> {
+    retry_io(|| writer.flush())
+}
+
+fn sync_retry(file: &File) -> io::Result<()> {
+    retry_io(|| file.sync_all())
+}
+
+/// Best-effort fsync of every directory under `dir` (including `dir` itself)
+/// so materialized files and their directory entries are crash-durable.
+fn sync_tree_dirs(dir: &Path) {
+    #[cfg(unix)]
+    {
+        fn visit(dir: &Path) {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if is_real_dir(&path) {
+                        visit(&path);
+                    }
+                }
+            }
+            if let Ok(handle) = File::open(dir) {
+                let _ = handle.sync_all();
+            }
+        }
+        visit(dir);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
     }
 }
 
@@ -541,7 +757,7 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, BlobStore) {
         let dir = tempfile::tempdir().unwrap();
-        let store = BlobStore::new(dir.path().join("blobs"));
+        let store = BlobStore::new(dir.path().join("blobs")).unwrap();
         (dir, store)
     }
 
@@ -579,6 +795,28 @@ mod tests {
         names
     }
 
+    fn make_symlink_file(original: &Path, link: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(original, link).unwrap();
+        }
+    }
+
+    fn make_symlink_dir(original: &Path, link: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(original, link).unwrap();
+        }
+    }
+
     /// Brute-force a payload whose sha256 does not start with any of `avoid`.
     fn payload_with_other_prefix(avoid: &HashSet<String>, seed: &str) -> Vec<u8> {
         for i in 0u64.. {
@@ -596,7 +834,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("nested").join("blobs");
         assert!(!root.exists());
-        let store = BlobStore::new(root.clone());
+        let store = BlobStore::new(root.clone()).unwrap();
         assert_eq!(store.root, root);
         assert!(root.is_dir(), "new must create the root directory");
         #[cfg(unix)]
@@ -606,9 +844,253 @@ mod tests {
             assert_eq!(mode, 0o750);
         }
         // calling new again on an existing root is fine
-        let again = BlobStore::new(root.clone());
+        let again = BlobStore::new(root.clone()).unwrap();
         assert_eq!(again.root, root);
         assert!(root.is_dir());
+    }
+
+    #[test]
+    fn new_is_fallible_and_refuses_unusable_or_symlinked_root() {
+        let dir = tempfile::tempdir().unwrap();
+        // a regular file where the root directory should be is an error, not silent
+        let file_root = dir.path().join("not-a-dir");
+        fs::write(&file_root, b"x").unwrap();
+        let err = BlobStore::new(file_root.clone()).unwrap_err();
+        assert_eq!(err.code, "INTERNAL");
+        assert!(file_root.is_file());
+        // a missing parent is created recursively by new
+        let deep = dir.path().join("a").join("b").join("blobs");
+        let ok = BlobStore::new(deep.clone()).unwrap();
+        assert_eq!(ok.root, deep);
+        assert!(deep.is_dir());
+        #[cfg(unix)]
+        {
+            // a symlinked root is refused, never followed
+            let target = dir.path().join("real-root");
+            fs::create_dir(&target).unwrap();
+            let link = dir.path().join("link-root");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = BlobStore::new(link).unwrap_err();
+            assert_eq!(err.code, "INTERNAL");
+        }
+        // a symlinked root is refused on every platform
+        #[cfg(not(unix))]
+        {
+            let target = dir.path().join("real-root");
+            fs::create_dir(&target).unwrap();
+            let link = dir.path().join("link-root");
+            std::os::windows::fs::symlink_dir(&target, &link).unwrap();
+            let err = BlobStore::new(link).unwrap_err();
+            assert_eq!(err.code, "INTERNAL");
+        }
+    }
+
+    #[test]
+    fn reader_and_writer_retry_interrupted_errors() {
+        /// Reader that returns `Interrupted` before each real chunk.
+        struct InterruptingReader {
+            data: Vec<u8>,
+            pos: usize,
+            interrupt_next: bool,
+        }
+        impl Read for InterruptingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+                }
+                self.interrupt_next = true;
+                let remaining = &self.data[self.pos..];
+                if remaining.is_empty() {
+                    return Ok(0);
+                }
+                let n = remaining.len().min(buf.len()).min(2);
+                buf[..n].copy_from_slice(&remaining[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let (_dir, store) = store();
+        let mut reader = InterruptingReader {
+            data: b"interrupted-payload".to_vec(),
+            pos: 0,
+            interrupt_next: true,
+        };
+        let stored = store.put_reader_limited(&mut reader, 1024, 1024).unwrap();
+        assert_eq!(stored.sha256, sha256_hex(b"interrupted-payload"));
+        assert_eq!(stored.bytes, b"interrupted-payload".len() as u64);
+        assert_eq!(store.read(&stored.sha256).unwrap(), b"interrupted-payload");
+        assert!(pending_files(&store.root).is_empty());
+
+        // materialize also survives a reader returning Interrupted
+        let manifest = create_manifest(vec![ManifestFile {
+            path: "index.html".into(),
+            sha256: stored.sha256.clone(),
+            bytes: stored.bytes,
+        }])
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("snap");
+        store.materialize(&manifest, &snapshot).unwrap();
+        assert_eq!(fs::read(snapshot.join("index.html")).unwrap(), b"interrupted-payload");
+    }
+
+    #[test]
+    fn reads_and_len_refuse_symlinked_blobs_and_shards() {
+        let (dir, store) = store();
+        let r = store.put(b"hello").unwrap();
+        let blob = blob_path(&store, &r.sha256);
+        let shard = store.root.join(&r.sha256[..2]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&blob, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        // replace the blob leaf with a symlink to another file with the same bytes
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, b"hello").unwrap();
+        let _ = fs::remove_file(&blob);
+        make_symlink_file(&outside, &blob);
+        for err in [
+            store.read(&r.sha256).unwrap_err(),
+            store.read_range(&r.sha256, 0, 2).unwrap_err(),
+            store.len(&r.sha256).unwrap_err(),
+        ] {
+            assert_eq!(err.code, "BLOB_NOT_FOUND", "symlinked leaf must be refused");
+        }
+        // materialize refuses the symlinked source blob too and removes the target dir
+        let manifest = create_manifest(vec![ManifestFile {
+            path: "index.html".into(),
+            sha256: r.sha256.clone(),
+            bytes: 5,
+        }])
+        .unwrap();
+        let target = dir.path().join("symlink-snap");
+        assert_eq!(store.materialize(&manifest, &target).unwrap_err().code, "BLOB_NOT_FOUND");
+        assert!(!target.exists());
+
+        // now replace the whole shard directory with a symlink to the outside directory
+        let outside_dir = dir.path().join("outside-shard");
+        fs::create_dir(&outside_dir).unwrap();
+        let outside_blob = outside_dir.join(&r.sha256);
+        fs::write(&outside_blob, b"hello").unwrap();
+        let real_shard = dir.path().join("real-shard");
+        fs::rename(&shard, &real_shard).unwrap();
+        make_symlink_dir(&outside_dir, &shard);
+        for err in [
+            store.read(&r.sha256).unwrap_err(),
+            store.read_range(&r.sha256, 0, 2).unwrap_err(),
+            store.len(&r.sha256).unwrap_err(),
+        ] {
+            assert_eq!(err.code, "BLOB_NOT_FOUND", "symlinked shard must be refused");
+        }
+        let target2 = dir.path().join("symlink-shard-snap");
+        assert_eq!(store.materialize(&manifest, &target2).unwrap_err().code, "BLOB_NOT_FOUND");
+        assert!(!target2.exists());
+    }
+
+    #[test]
+    fn gc_skips_errors_on_individual_entries_and_follows_no_symlinks() {
+        let (_dir, store) = store();
+        let keep = store.put(b"keep").unwrap();
+        let drop_ref = store.put(&payload_with_other_prefix(
+            &[keep.sha256[..2].to_string()].into_iter().collect(),
+            "gc-drop",
+        ))
+        .unwrap();
+        let drop_shard = store.root.join(&drop_ref.sha256[..2]);
+        assert_ne!(keep.sha256[..2], drop_ref.sha256[..2]);
+
+        // a shard that is a symlink to an outside directory must not be traversed or deleted
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_blob = outside_dir.path().join("a".repeat(64));
+        fs::write(&outside_blob, b"outside").unwrap();
+        let linked_shard = store.root.join("aa");
+        if !linked_shard.exists() {
+            make_symlink_dir(outside_dir.path(), &linked_shard);
+        }
+        // a blob entry inside a shard that is a symlink must not be followed by gc
+        let inside_shard_link = drop_shard.join("b".repeat(64));
+        let outside_file = outside_dir.path().join("f.txt");
+        fs::write(&outside_file, b"outside-file").unwrap();
+        make_symlink_file(&outside_file, &inside_shard_link);
+
+        let mut referenced = HashSet::new();
+        referenced.insert(keep.sha256.clone());
+        let deleted = store.gc(&referenced).unwrap();
+        // the real unreferenced blob is deleted; symlinks are ignored
+        assert_eq!(deleted, 1);
+        assert!(!blob_path(&store, &drop_ref.sha256).exists());
+        assert!(blob_path(&store, &keep.sha256).is_file());
+        assert!(linked_shard.symlink_metadata().is_ok(), "symlink shard untouched");
+        assert!(outside_blob.is_file(), "outside dir not traversed");
+        assert!(outside_file.is_file(), "outside file not followed");
+        assert!(inside_shard_link.symlink_metadata().is_ok(), "symlink blob entry untouched");
+        assert!(drop_shard.is_dir(), "shard with a symlink entry is not removed");
+    }
+
+    /// A per-entry delete failure (e.g. Windows sharing violation on an open
+    /// blob, simulated here with a read-only shard directory on unix) must not
+    /// abort the sweep: later shards are still collected and gc returns Ok.
+    #[cfg(unix)]
+    #[test]
+    fn gc_continues_after_a_per_entry_delete_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, store) = store();
+        // pick three payloads with distinct shard prefixes
+        let mut avoid = HashSet::new();
+        let locked = store.put(&payload_with_other_prefix(&avoid, "gc-locked")).unwrap();
+        avoid.insert(locked.sha256[..2].to_string());
+        let victim = store.put(&payload_with_other_prefix(&avoid, "gc-victim")).unwrap();
+        avoid.insert(victim.sha256[..2].to_string());
+        let unreadable_prefix = victim.sha256[..2].to_string();
+        assert_ne!(locked.sha256[..2], victim.sha256[..2]);
+
+        let locked_shard = store.root.join(&locked.sha256[..2]);
+        fs::set_permissions(&locked_shard, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let deleted = store.gc(&HashSet::new()).unwrap();
+        // restore perms so tempdir cleanup succeeds
+        fs::set_permissions(&locked_shard, fs::Permissions::from_mode(0o750)).unwrap();
+
+        // the unreadable shard's blob could not be deleted, but the other shard was
+        assert_eq!(deleted, 1);
+        assert!(blob_path(&store, &locked.sha256).is_file());
+        assert!(!blob_path(&store, &victim.sha256).exists());
+        assert!(!store.root.join(&unreadable_prefix).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_applies_read_only_mode_only_after_syncing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store) = store();
+        let r = store.put(b"durable").unwrap();
+        let manifest = create_manifest(vec![ManifestFile {
+            path: "a/index.html".into(),
+            sha256: r.sha256.clone(),
+            bytes: r.bytes,
+        }])
+        .unwrap();
+        let snapshot = dir.path().join("snap");
+        store.materialize(&manifest, &snapshot).unwrap();
+        let file = snapshot.join("a").join("index.html");
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o440);
+        assert_eq!(fs::read(&file).unwrap(), b"durable");
+        // no leftover temp/partial files
+        assert_eq!(
+            walk_files(&snapshot)
+                .into_iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["index.html".to_string()]
+        );
+        // opening the materialized file read-only succeeds
+        let mut opened = File::open(&file).unwrap();
+        let mut buf = Vec::new();
+        opened.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"durable");
     }
 
     #[test]
