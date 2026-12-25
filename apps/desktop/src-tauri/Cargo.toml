@@ -23,7 +23,7 @@ hex = "0.4"
 http = "1"
 infer = "0.19"
 ipnet = "2"
-keyring = "3"
+keyring = { version = "3", features = ["windows-native", "sync-secret-service", "crypto-rust"] }
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
