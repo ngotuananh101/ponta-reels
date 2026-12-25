@@ -152,6 +152,10 @@ pub enum KeySource {
     File,
 }
 
+fn key_store_invalid() -> AppError {
+    AppError::new("KEY_STORE_INVALID", "Secret key storage contains invalid material")
+}
+
 /// Storage for the 32-byte provider secret encryption key.
 pub trait KeyStore: Send + Sync {
     /// Loads the existing key or creates and persists one when absent.
@@ -176,6 +180,15 @@ pub trait KeyStore: Send + Sync {
     fn mark_selected(&self, _source: KeySource) -> AppResult<()> {
         Ok(())
     }
+
+    /// Serializes key source selection and creation. Implementations backed by
+    /// files should hold an OS advisory lock for the duration of `run`.
+    fn with_selection_lock(
+        &self,
+        run: &mut dyn FnMut() -> AppResult<SecretKey>,
+    ) -> AppResult<SecretKey> {
+        run()
+    }
 }
 
 fn random_key() -> Zeroizing<[u8; KEY_BYTES]> {
@@ -188,11 +201,11 @@ fn decode_key(encoded: &str) -> AppResult<[u8; KEY_BYTES]> {
     let trimmed = encoded.trim();
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(trimmed)
-        .map_err(|_| key_store_unavailable())?;
+        .map_err(|_| key_store_invalid())?;
     let key: [u8; KEY_BYTES] = bytes
         .as_slice()
         .try_into()
-        .map_err(|_| key_store_unavailable())?;
+        .map_err(|_| key_store_invalid())?;
     Ok(key)
 }
 
@@ -236,23 +249,225 @@ pub struct FileKeyStore {
     pub path: PathBuf,
 }
 
-fn selection_marker_path(path: &Path) -> PathBuf {
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_default();
-    name.push(".source");
+    name.push(suffix);
     path.with_file_name(name)
+}
+
+fn selection_marker_path(path: &Path) -> PathBuf {
+    sibling_with_suffix(path, ".source")
+}
+
+fn marker_temp_path(marker: &Path) -> PathBuf {
+    sibling_with_suffix(marker, ".tmp")
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    sibling_with_suffix(path, ".lock")
+}
+
+#[cfg(test)]
+fn lock_path_for_test(path: &Path) -> PathBuf {
+    lock_path(path)
+}
+
+#[cfg(test)]
+fn fail_next_marker_write(marker: &Path) -> PathBuf {
+    let tmp = marker_temp_path(marker);
+    fs::create_dir(&tmp).unwrap();
+    tmp
+}
+
+/// For stores using the default no-op selection lock, record and verify the
+/// selected source before returning so concurrent first launches cannot both
+/// observe "unselected" and write opposite markers.
+fn settle_selection<F: KeyStore>(fallback: &F, selected: &SecretKey) -> AppResult<()> {
+    let source = if selected.fallback {
+        KeySource::File
+    } else {
+        KeySource::Keychain
+    };
+    fallback.mark_selected(source)?;
+    match fallback.selected_source()? {
+        Some(seen) if seen != source => Err(key_store_unavailable()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+fn tighten_regular_file_0600(file: &fs::File) -> AppResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = file.metadata().map_err(|_| key_store_unavailable())?;
+    if !meta.file_type().is_file() {
+        return Err(key_store_invalid());
+    }
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| key_store_unavailable())?;
+        let after = file.metadata().map_err(|_| key_store_unavailable())?;
+        if after.permissions().mode() & 0o777 != 0o600 {
+            return Err(key_store_invalid());
+        }
+    }
+    Ok(())
+}
+
+/// Opens an existing regular file without following symlinks. Returns `None`
+/// when the path does not exist.
+fn open_existing_regular(path: &Path) -> AppResult<Option<fs::File>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(key_store_unavailable()),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(key_store_invalid());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(|_| key_store_unavailable())?;
+    let file_type = file.metadata().map_err(|_| key_store_unavailable())?;
+    if !file_type.file_type().is_file() {
+        return Err(key_store_invalid());
+    }
+    #[cfg(unix)]
+    tighten_regular_file_0600(&file)?;
+    Ok(Some(file))
+}
+
+fn read_existing_marker(path: &Path) -> AppResult<Option<KeySource>> {
+    let mut file = match open_existing_regular(path)? {
+        Some(file) => file,
+        None => return Ok(None),
+    };
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content)
+        .map_err(|_| key_store_unavailable())?;
+    match content.trim() {
+        "file" => Ok(Some(KeySource::File)),
+        "keychain" => Ok(Some(KeySource::Keychain)),
+        _ => Err(key_store_invalid()),
+    }
 }
 
 impl FileKeyStore {
     fn read_existing(path: &Path) -> AppResult<Option<[u8; KEY_BYTES]>> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = fs::read_to_string(path).map_err(|_| key_store_unavailable())?;
+        let mut file = match open_existing_regular(path)? {
+            Some(file) => file,
+            None => return Ok(None),
+        };
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut file, &mut raw)
+            .map_err(|_| key_store_unavailable())?;
         decode_key(&raw).map(Some)
     }
+
+    fn ensure_parent(path: &Path) -> AppResult<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                fs::create_dir_all(parent).map_err(|_| key_store_unavailable())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_marker_atomic(&self, marker: &Path, content: &str) -> AppResult<()> {
+        Self::ensure_parent(marker)?;
+        let tmp = marker_temp_path(marker);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(|_| key_store_unavailable())?;
+        let write_result = (|| -> AppResult<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|_| key_store_unavailable())?;
+                let mode = file
+                    .metadata()
+                    .map_err(|_| key_store_unavailable())?
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                if mode != 0o600 {
+                    return Err(key_store_unavailable());
+                }
+            }
+            file.write_all(content.as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|_| key_store_unavailable())
+        })();
+        if let Err(err) = write_result {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        drop(file);
+        if fs::rename(&tmp, marker).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Err(key_store_unavailable());
+        }
+        Ok(())
+    }
+}
+
+struct SelectionLock(fs::File);
+
+impl Drop for SelectionLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_selection_lock(path: &Path) -> AppResult<SelectionLock> {
+    FileKeyStore::ensure_parent(path)?;
+    let lock_path = lock_path(path);
+    // Reject an existing symlink or non-regular lock path before opening.
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) if meta.file_type().is_dir() || meta.file_type().is_symlink() => {
+            return Err(key_store_unavailable());
+        }
+        Ok(meta) if !meta.file_type().is_file() => return Err(key_store_unavailable()),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(key_store_unavailable()),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&lock_path).map_err(|_| key_store_unavailable())?;
+    let meta = file.metadata().map_err(|_| key_store_unavailable())?;
+    if !meta.file_type().is_file() {
+        return Err(key_store_unavailable());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| key_store_unavailable())?;
+        }
+    }
+    file.lock().map_err(|_| key_store_unavailable())?;
+    Ok(SelectionLock(file))
 }
 
 impl KeyStore for FileKeyStore {
@@ -260,11 +475,7 @@ impl KeyStore for FileKeyStore {
         if let Some(key) = Self::read_existing(&self.path)? {
             return Ok(key);
         }
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|_| key_store_unavailable())?;
-            }
-        }
+        Self::ensure_parent(&self.path)?;
         let key = random_key();
         let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(key.as_ref()));
         let mut options = fs::OpenOptions::new();
@@ -279,7 +490,7 @@ impl KeyStore for FileKeyStore {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Lost a creation race: reload whatever is on disk.
                 return Self::read_existing(&self.path)?
-                    .ok_or_else(key_store_unavailable);
+                    .ok_or_else(key_store_invalid);
             }
             Err(_) => return Err(key_store_unavailable()),
         };
@@ -288,6 +499,15 @@ impl KeyStore for FileKeyStore {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|_| key_store_unavailable())?;
+            let mode = file
+                .metadata()
+                .map_err(|_| key_store_unavailable())?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode != 0o600 {
+                return Err(key_store_unavailable());
+            }
         }
         file.write_all(encoded.as_bytes())
             .and_then(|_| file.write_all(b"\n"))
@@ -301,52 +521,46 @@ impl KeyStore for FileKeyStore {
     }
 
     fn has_existing_key(&self) -> AppResult<bool> {
-        Ok(self.path.exists())
+        let meta = match fs::symlink_metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(key_store_unavailable()),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(key_store_invalid());
+        }
+        Ok(true)
     }
 
     fn selected_source(&self) -> AppResult<Option<KeySource>> {
-        let marker = selection_marker_path(&self.path);
-        if !marker.exists() {
-            return Ok(None);
-        }
-        let content = fs::read_to_string(&marker).map_err(|_| key_store_unavailable())?;
-        match content.trim() {
-            "file" => Ok(Some(KeySource::File)),
-            "keychain" => Ok(Some(KeySource::Keychain)),
-            _ => Err(key_store_unavailable()),
-        }
+        read_existing_marker(&selection_marker_path(&self.path))
     }
 
     fn mark_selected(&self, source: KeySource) -> AppResult<()> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|_| key_store_unavailable())?;
+        let marker = selection_marker_path(&self.path);
+        if let Some(existing) = read_existing_marker(&marker)? {
+            if existing == source {
+                return Ok(());
             }
+            return Err(key_store_invalid());
         }
         let content = match source {
             KeySource::File => "file\n",
             KeySource::Keychain => "keychain\n",
         };
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(selection_marker_path(&self.path))
-            .map_err(|_| key_store_unavailable())?;
-        file.write_all(content.as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|_| key_store_unavailable())
+        self.write_marker_atomic(&marker, content)
+    }
+
+    fn with_selection_lock(
+        &self,
+        run: &mut dyn FnMut() -> AppResult<SecretKey>,
+    ) -> AppResult<SecretKey> {
+        let _lock = acquire_selection_lock(&self.path)?;
+        run()
     }
 }
 
-/// Loads the provider secret key: uses `primary`, falling back to `fallback`
-/// only when no source has been selected yet and `primary` fails. The selected
-/// source is retained across restarts; a previously selected source whose key
-/// is now missing or unreadable fails closed and never creates a new key.
-pub fn load_key_with<K: KeyStore, F: KeyStore>(
+fn load_key_locked<K: KeyStore, F: KeyStore>(
     primary: &K,
     fallback: &F,
 ) -> AppResult<SecretKey> {
@@ -362,48 +576,67 @@ pub fn load_key_with<K: KeyStore, F: KeyStore>(
             fallback: true,
         });
     }
-    match selected {
+    let loaded = match selected {
         Some(KeySource::File) => {
             let key = fallback
                 .load_existing()?
                 .ok_or_else(key_store_unavailable)?;
-            Ok(SecretKey {
+            SecretKey {
                 key: Zeroizing::new(key),
                 fallback: true,
-            })
+            }
         }
         Some(KeySource::Keychain) => {
             let key = primary
                 .load_existing()?
                 .ok_or_else(key_store_unavailable)?;
-            Ok(SecretKey {
+            SecretKey {
                 key: Zeroizing::new(key),
                 fallback: false,
-            })
+            }
         }
         None => match primary.load_or_create() {
             Ok(key) => {
                 fallback.mark_selected(KeySource::Keychain)?;
-                Ok(SecretKey {
+                SecretKey {
                     key: Zeroizing::new(key),
                     fallback: false,
-                })
+                }
             }
-            Err(_) => {
+            // Only transient/unavailable primary storage permits fallback;
+            // invalid or unreadable existing material fails closed.
+            Err(err) if err.code == "KEY_STORE_UNAVAILABLE" => {
                 let key = fallback.load_or_create()?;
                 fallback.mark_selected(KeySource::File)?;
-                Ok(SecretKey {
+                SecretKey {
                     key: Zeroizing::new(key),
                     fallback: true,
-                })
+                }
             }
+            Err(err) => return Err(err),
         },
-    }
+    };
+    settle_selection(fallback, &loaded)?;
+    Ok(loaded)
+}
+
+/// Loads the provider secret key: uses `primary`, falling back to `fallback`
+/// only when no source has been selected yet and `primary` is unavailable.
+/// Selection and creation are serialized through the fallback store's OS
+/// advisory lock. The selected source is retained across restarts; a
+/// previously selected source whose key is missing or unreadable fails closed
+/// and never creates a new key.
+pub fn load_key_with<K: KeyStore, F: KeyStore>(
+    primary: &K,
+    fallback: &F,
+) -> AppResult<SecretKey> {
+    fallback.with_selection_lock(&mut || load_key_locked(primary, fallback))
 }
 
 #[cfg(test)]
 pub struct MemoryKeyStore {
     key: Option<[u8; 32]>,
+    invalid: bool,
     calls: std::sync::atomic::AtomicUsize,
 }
 
@@ -412,6 +645,7 @@ impl MemoryKeyStore {
     pub fn new(key: [u8; 32]) -> Self {
         Self {
             key: Some(key),
+            invalid: false,
             calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -419,6 +653,15 @@ impl MemoryKeyStore {
     pub fn failing() -> Self {
         Self {
             key: None,
+            invalid: false,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub fn invalid() -> Self {
+        Self {
+            key: None,
+            invalid: true,
             calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -433,6 +676,9 @@ impl KeyStore for MemoryKeyStore {
     fn load_or_create(&self) -> AppResult<[u8; 32]> {
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.invalid {
+            return Err(key_store_invalid());
+        }
         self.key.ok_or_else(key_store_unavailable)
     }
 }
@@ -684,7 +930,7 @@ mod tests {
             fs::write(&path, bad).unwrap();
             let store = FileKeyStore { path: path.clone() };
             let err = store.load_or_create().unwrap_err();
-            assert_eq!(err.code, "KEY_STORE_UNAVAILABLE");
+            assert_eq!(err.code, "KEY_STORE_INVALID");
             assert_eq!(fs::read_to_string(&path).unwrap(), bad, "must not overwrite");
         }
         // Unreadable permissions surface an error rather than replacing material.
@@ -775,7 +1021,7 @@ mod tests {
             &FileKeyStore { path: key_path.clone() },
         )
         .unwrap_err();
-        assert_eq!(err.code, "KEY_STORE_UNAVAILABLE");
+        assert_eq!(err.code, "KEY_STORE_INVALID");
     }
 
     #[test]
@@ -806,7 +1052,7 @@ mod tests {
             &FileKeyStore { path: key_path.clone() },
         )
         .unwrap_err();
-        assert_eq!(err.code, "KEY_STORE_UNAVAILABLE");
+        assert_eq!(err.code, "KEY_STORE_INVALID");
         assert_eq!(fs::read_to_string(&key_path).unwrap(), "corrupted");
 
         fs::write(&key_path, &original_file).unwrap();
@@ -844,5 +1090,334 @@ mod tests {
         .unwrap();
         assert!(fb.fallback);
         assert!(key_path.exists());
+    }
+
+    #[test]
+    fn concurrent_first_load_creates_single_fallback_key() {
+        for _ in 0..8 {
+            use std::sync::{Arc, Barrier};
+            let dir = tempfile::tempdir().unwrap();
+            let key_path = dir.path().join("provider-secret-key");
+            let threads = 8;
+            let barrier = Arc::new(Barrier::new(threads));
+            let results: Vec<([u8; 32], bool)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|_| {
+                        let barrier = Arc::clone(&barrier);
+                        let key_path = key_path.clone();
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let loaded = load_key_with(
+                                &MemoryKeyStore::failing(),
+                                &FileKeyStore { path: key_path },
+                            )
+                            .unwrap();
+                            (*loaded.key, loaded.fallback)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for (loaded, fallback) in &results {
+                assert!(*fallback);
+                assert_eq!(loaded, &results[0].0);
+            }
+            assert_eq!(
+                fs::read_to_string(selection_marker_path(&key_path)).unwrap(),
+                "file\n"
+            );
+            let names: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                names.iter().filter(|n| n.ends_with(".tmp") || n.contains(".tmp-")).count(),
+                0,
+                "no temp files left: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_first_load_with_healthy_keychain_selects_single_source() {
+        for _ in 0..8 {            use std::sync::{Arc, Barrier};
+            let dir = tempfile::tempdir().unwrap();
+            let key_path = dir.path().join("provider-secret-key");
+            let primary = MemoryKeyStore::new(key(91));
+            let threads = 8;
+            let barrier = Arc::new(Barrier::new(threads));
+            let results: Vec<([u8; 32], bool)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|_| {
+                        let barrier = Arc::clone(&barrier);
+                        let key_path = key_path.clone();
+                        let primary = &primary;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let loaded =
+                                load_key_with(primary, &FileKeyStore { path: key_path }).unwrap();
+                            (*loaded.key, loaded.fallback)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for (loaded, fallback) in &results {
+                assert!(!*fallback);
+                assert_eq!(loaded, &key(91));
+            }
+            assert_eq!(
+                primary.calls() as u32,
+                threads as u32,
+                "each concurrent caller consults the primary keychain exactly once"
+            );
+            assert!(!key_path.exists());
+            assert_eq!(
+                fs::read_to_string(selection_marker_path(&key_path)).unwrap(),
+                "keychain\n"
+            );
+    
+        }
+    }
+
+    #[test]
+    fn existing_marker_is_used_without_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        let first = load_key_with(
+            &MemoryKeyStore::failing(),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap();
+        let marker = selection_marker_path(&key_path);
+        let marker_meta = fs::metadata(&marker).unwrap();
+        let key_meta = fs::metadata(&key_path).unwrap();
+        #[cfg(unix)]
+        let marker_ino = {
+            use std::os::unix::fs::MetadataExt;
+            marker_meta.ino()
+        };
+        #[cfg(unix)]
+        let key_ino = {
+            use std::os::unix::fs::MetadataExt;
+            key_meta.ino()
+        };
+
+        let again = load_key_with(
+            &MemoryKeyStore::new(key(44)),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap();
+        assert!(again.fallback);
+        assert_eq!(*again.key, *first.key);
+        let marker_after = fs::metadata(&marker).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            assert_eq!(marker_after.ino(), marker_ino, "marker must not be rewritten");
+            assert_eq!(fs::metadata(&key_path).unwrap().ino(), key_ino);
+            assert_eq!(marker_after.permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "file\n");
+    }
+
+    #[test]
+    fn marker_written_atomically_with_0600_and_no_temp_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        let loaded = load_key_with(
+            &MemoryKeyStore::new(key(31)),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap();
+        assert!(!loaded.fallback);
+        let marker = selection_marker_path(&key_path);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "keychain\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&marker).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|n| n == "provider-secret-key.source"
+                || n == "provider-secret-key.lock"),
+            "unexpected files: {names:?}"
+        );
+    }
+
+    #[test]
+    fn marker_write_failure_retains_existing_key_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        let marker = selection_marker_path(&key_path);
+        let blocker = fail_next_marker_write(&marker);
+        let err = load_key_with(
+            &MemoryKeyStore::failing(),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "KEY_STORE_UNAVAILABLE");
+        assert!(key_path.exists(), "key created before marker failure");
+        assert!(!marker.exists());
+        fs::remove_dir(&blocker).unwrap();
+        let raw = fs::read_to_string(&key_path).unwrap();
+        let created: [u8; 32] = base64::engine::general_purpose::STANDARD
+            .decode(raw.trim())
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        let retry = load_key_with(
+            &MemoryKeyStore::failing(),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap();
+        assert!(retry.fallback);
+        assert_eq!(*retry.key, created, "existing key must be retained");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "file\n");
+        assert_eq!(fs::read_to_string(&key_path).unwrap(), raw);
+
+        // Keychain-selected marker failure also recovers on retry with same key.
+        let key2 = dir.path().join("keychain-key");
+        let marker2 = selection_marker_path(&key2);
+        let blocker2 = fail_next_marker_write(&marker2);
+        let primary = MemoryKeyStore::new(key(21));
+        let err = load_key_with(&primary, &FileKeyStore { path: key2.clone() }).unwrap_err();
+        assert_eq!(err.code, "KEY_STORE_UNAVAILABLE");
+        assert!(!marker2.exists());
+        assert!(!key2.exists());
+        fs::remove_dir(&blocker2).unwrap();
+        let retry = load_key_with(&primary, &FileKeyStore { path: key2.clone() }).unwrap();
+        assert!(!retry.fallback);
+        assert_eq!(*retry.key, key(21));
+        assert_eq!(fs::read_to_string(&marker2).unwrap(), "keychain\n");
+    }
+
+    #[test]
+    fn invalid_primary_key_material_fails_closed_without_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        let primary = MemoryKeyStore::invalid();
+        let err = load_key_with(&primary, &FileKeyStore { path: key_path.clone() }).unwrap_err();
+        assert_eq!(err.code, "KEY_STORE_INVALID");
+        assert_eq!(primary.calls(), 1);
+        assert!(!key_path.exists(), "fallback must not be created");
+        assert!(!selection_marker_path(&key_path).exists());
+    }
+
+    #[test]
+    fn lock_failure_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        let lock_path = lock_path_for_test(&key_path);
+        fs::create_dir(&lock_path).unwrap();
+        let err = load_key_with(
+            &MemoryKeyStore::new(key(51)),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "KEY_STORE_UNAVAILABLE");
+        assert!(!key_path.exists());
+        assert!(!selection_marker_path(&key_path).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlink_key_and_marker_are_rejected() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target-key");
+        let valid = base64::engine::general_purpose::STANDARD.encode([8u8; 32]);
+        fs::write(&target, format!("{valid}\n")).unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        symlink(&target, &key_path).unwrap();
+        let store = FileKeyStore { path: key_path.clone() };
+        assert_eq!(store.load_or_create().unwrap_err().code, "KEY_STORE_INVALID");
+        assert_eq!(store.load_existing().unwrap_err().code, "KEY_STORE_INVALID");
+        assert_eq!(store.has_existing_key().unwrap_err().code, "KEY_STORE_INVALID");
+        assert!(fs::symlink_metadata(&key_path).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), format!("{valid}\n"));
+        assert!(!selection_marker_path(&key_path).exists());
+
+        // Symlink marker must be rejected without following or replacing it.
+        let key_path2 = dir.path().join("provider-secret-key-2");
+        let marker = selection_marker_path(&key_path2);
+        let marker_target = dir.path().join("marker-target");
+        fs::write(&marker_target, "file\n").unwrap();
+        symlink(&marker_target, &marker).unwrap();
+        let err = load_key_with(
+            &MemoryKeyStore::new(key(52)),
+            &FileKeyStore { path: key_path2.clone() },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "KEY_STORE_INVALID");
+        assert!(fs::symlink_metadata(&marker).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&marker_target).unwrap(), "file\n");
+        assert!(!key_path2.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_non_regular_key_and_marker_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        fs::create_dir(&key_path).unwrap();
+        let store = FileKeyStore { path: key_path.clone() };
+        assert_eq!(store.load_or_create().unwrap_err().code, "KEY_STORE_INVALID");
+        assert_eq!(store.load_existing().unwrap_err().code, "KEY_STORE_INVALID");
+        assert_eq!(store.has_existing_key().unwrap_err().code, "KEY_STORE_INVALID");
+
+        let key_path2 = dir.path().join("provider-secret-key-2");
+        let marker = selection_marker_path(&key_path2);
+        fs::create_dir(&marker).unwrap();
+        let err = load_key_with(
+            &MemoryKeyStore::failing(),
+            &FileKeyStore { path: key_path2.clone() },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "KEY_STORE_INVALID");
+        assert!(!key_path2.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_loose_existing_key_and_marker_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("provider-secret-key");
+        let valid = base64::engine::general_purpose::STANDARD.encode([6u8; 32]);
+        fs::write(&key_path, format!("{valid}\n")).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let store = FileKeyStore { path: key_path.clone() };
+        assert_eq!(store.load_or_create().unwrap(), [6u8; 32]);
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let loaded = load_key_with(
+            &MemoryKeyStore::new(key(53)),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap();
+        assert!(loaded.fallback);
+        assert_eq!(*loaded.key, [6u8; 32]);
+        let marker = selection_marker_path(&key_path);
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+        let reloaded = load_key_with(
+            &MemoryKeyStore::new(key(54)),
+            &FileKeyStore { path: key_path.clone() },
+        )
+        .unwrap();
+        assert_eq!(*reloaded.key, [6u8; 32]);
+        assert_eq!(
+            fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
