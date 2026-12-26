@@ -495,6 +495,35 @@ mod tests {
         std::env::remove_var("PONTA_RESOURCES_DIR");
     }
 
+    #[test]
+    fn run_agent_future_is_send() {
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+        let (_dir, launcher) = scripted("process.exit(0)");
+        let task = task();
+        let relay = "http://127.0.0.1:1234/private/ai/messages";
+        let capability = "A".repeat(43);
+        assert_send(launcher.run_agent(&task, relay, &capability, token()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_agent_future_runs_under_tokio_spawn() {
+        let (_dir, launcher) = scripted(
+            "process.stdin.resume(); process.stdin.on('end',()=>process.stdout.write('{\"ok\":false,\"code\":\"AGENT_FAILED\"}'));",
+        );
+        let task = task();
+        let relay = "http://127.0.0.1:1234/private/ai/messages";
+        let capability = "A".repeat(43);
+        let result = tokio::spawn(async move {
+            launcher
+                .run_agent(&task, relay, &capability, token())
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        expect_failure(result, "AGENT_FAILED");
+    }
+
     #[tokio::test]
     async fn rejects_invalid_arguments_before_spawning() {
         let (_dir, launcher) = scripted("process.exit(1)");

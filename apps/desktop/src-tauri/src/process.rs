@@ -12,6 +12,12 @@ pub struct ChildGuard {
     job: Option<windows_sys::Win32::Foundation::HANDLE>,
 }
 
+// The Windows job handle is an owned kernel HANDLE with no thread affinity and
+// is only closed/terminated by `&mut self`, so moving the guard across threads
+// is sound. This keeps launcher futures `Send` for Tauri commands.
+#[cfg(windows)]
+unsafe impl Send for ChildGuard {}
+
 impl ChildGuard {
     /// Creates a guard around an already spawned child.
     pub fn new(child: Child) -> Self {
