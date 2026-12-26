@@ -1,5 +1,6 @@
 packages:
   - apps/*
+  - apps/desktop/agent
   - packages/*
 
 # The only build hook needed by the workspace is the native esbuild helper.

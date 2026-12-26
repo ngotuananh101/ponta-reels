@@ -4,8 +4,10 @@ pub mod assets;
 pub mod contracts;
 pub mod db;
 pub mod error;
+pub mod process;
 pub mod projects;
 pub mod providers;
+pub mod sidecars;
 pub mod storage;
 pub use error::{AppError, AppResult};
 

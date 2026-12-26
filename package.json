@@ -14,7 +14,8 @@
     "build:web": "vite build apps/web --config apps/web/vite.config.ts",
     "build": "pnpm build:server && pnpm build:web",
     "smoke": "pnpm build:server && node dist/tests/render/smoke.js",
-    "test:desktop": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml"
+    "test:desktop": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "build:desktop-agent": "pnpm --filter @ponta/desktop-agent build"
   },
   "devDependencies": {
     "@hyperframes/player": "0.10.7",
