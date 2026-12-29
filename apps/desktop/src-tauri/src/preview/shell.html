@@ -1,0 +1,35 @@
+<!doctype html><html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Preview</title><style>
+:root { color-scheme: dark; font: 14px system-ui, sans-serif; --accent: #d8f394; --surface: #181b20; --border: #323941; }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: grid; grid-template-rows: minmax(0, 1fr) auto; color: #f0f2ed; background: #0a0c0e; }
+.stage { position: relative; min-width: 0; min-height: 0; }
+hyperframes-player { display: block; width: 100%; height: 100%; }
+.status { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 12px; background: #101215; color: #b5bdc6; text-align: center; }
+.status[hidden] { display: none; }
+.controls { display: grid; grid-template-columns: 44px 44px minmax(0, 1fr) auto; align-items: center; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); background: var(--surface); }
+.controls button { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 1px solid var(--border); border-radius: 10px; background: #262b32; color: #f0f2ed; cursor: pointer; }
+.controls button:hover:not(:disabled) { background: #394149; }
+.controls .primary { border-color: transparent; background: var(--accent); color: #202917; }
+.controls .primary:hover:not(:disabled) { background: #e7f8bc; }
+.controls button:disabled, .controls input:disabled { opacity: .5; cursor: default; }
+.controls :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.controls svg { width: 18px; height: 18px; fill: currentColor; }
+.controls input { display: block; width: 100%; min-width: 0; height: 28px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.clock { font: 600 .8rem ui-monospace, monospace; font-variant-numeric: tabular-nums; white-space: nowrap; color: #b5bdc6; }
+@media (max-width: 250px) {
+  .controls { grid-template-columns: 44px 44px minmax(0, 1fr); }
+  .controls input { grid-column: 1 / -1; grid-row: 2; }
+  .clock { justify-self: end; }
+}
+</style></head><body>
+<div class="stage"><hyperframes-player src="./content/index.html" sandbox-origin="opaque"></hyperframes-player>
+<p class="status" id="status" role="status">Đang tải / Loading…</p></div>
+<div class="controls" role="group" aria-label="Điều khiển phát / Playback controls">
+<button class="primary" id="play" type="button" aria-label="Phát / Play" title="Phát / Play" disabled>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></button>
+<button id="pause" type="button" aria-label="Tạm dừng / Pause" title="Tạm dừng / Pause" disabled>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg></button>
+<input id="seek" type="range" min="0" max="0" value="0" step="0.01" aria-label="Vị trí phát / Playhead" disabled>
+<span class="clock" id="clock">0:00 / 0:00</span></div>
+<script src="./player.js"></script><script src="./shell.js"></script></body></html>

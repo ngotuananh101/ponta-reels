@@ -6,6 +6,7 @@ pub mod contracts;
 pub mod db;
 pub mod error;
 pub mod events;
+pub mod preview;
 pub mod process;
 pub mod projects;
 pub mod render;

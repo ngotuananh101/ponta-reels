@@ -1,4 +1,4 @@
-mod candidates;
+pub(crate) mod candidates;
 mod edit;
 mod runs;
 #[cfg(test)]
