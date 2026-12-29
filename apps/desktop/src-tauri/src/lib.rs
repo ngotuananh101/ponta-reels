@@ -1,5 +1,6 @@
 extern crate self as ponta_studio;
 
+pub mod ai;
 pub mod assets;
 pub mod contracts;
 pub mod db;

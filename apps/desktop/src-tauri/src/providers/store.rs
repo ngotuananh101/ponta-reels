@@ -276,6 +276,37 @@ fn resolve_update(row: &ProviderRow, patch: ProviderPatch) -> AppResult<Resolved
 }
 
 impl ProviderService {
+    pub(crate) fn edit_choice(conn: &Connection, id: &str, version: i64) -> AppResult<ProviderChoice> {
+        let row = read_provider_opt(conn, id)?.ok_or_else(provider_changed)?;
+        if !row.enabled || row.config_version != version {
+            return Err(provider_changed());
+        }
+        if !row.ready() {
+            return Err(provider_not_ready());
+        }
+        Ok(row.choice())
+    }
+
+    // Re-open only for the exact configuration selected by the user. Called on
+    // every relay request so a previous attempt cannot use a rotated credential.
+    pub(crate) fn edit_snapshot(&self, choice: &ProviderChoice) -> AppResult<ProbeSnapshot> {
+        self.db.with(|conn| {
+            let row = read_provider_opt(conn, &choice.id)?.ok_or_else(provider_changed)?;
+            if !row.ready() || row.config_version != choice.config_version {
+                return Err(provider_changed());
+            }
+            let secret = open_secret(&self.key.key, &row.id, row.kind, &row.sealed_secret)?;
+            Ok(ProbeSnapshot {
+                id: row.id,
+                kind: row.kind,
+                model: row.model,
+                base_url: row.base_url,
+                auth_header: row.auth_header,
+                secret,
+            })
+        })
+    }
+
     pub fn new(db: Db, key: SecretKey, worker: Arc<dyn ProbeRunner>) -> Self {
         Self {
             db,

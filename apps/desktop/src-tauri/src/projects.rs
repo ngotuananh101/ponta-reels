@@ -286,7 +286,7 @@ fn project(conn: &Connection, id: &str) -> AppResult<Project> {
     .ok_or_else(|| AppError::new("NOT_FOUND", "Project not found"))
 }
 
-fn check_base(conn: &Connection, id: &str, base: &str) -> AppResult<Project> {
+pub(crate) fn check_base(conn: &Connection, id: &str, base: &str) -> AppResult<Project> {
     let p = project(conn, id)?;
     if p.current_revision_id != base {
         return Err(AppError::new(
@@ -330,7 +330,7 @@ pub(crate) fn revision(
     ))
 }
 
-fn revision_assets(conn: &Connection, id: &str) -> AppResult<BTreeMap<String, String>> {
+pub(crate) fn revision_assets(conn: &Connection, id: &str) -> AppResult<BTreeMap<String, String>> {
     let mut stmt =
         conn.prepare("SELECT path,asset_id FROM revision_assets WHERE revision_id=?1")?;
     let rows = stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -352,7 +352,7 @@ fn insert_revision(
     Ok(())
 }
 
-fn commit_revision(
+pub(crate) fn commit_revision(
     tx: &Transaction<'_>,
     p: &Project,
     source: &str,
