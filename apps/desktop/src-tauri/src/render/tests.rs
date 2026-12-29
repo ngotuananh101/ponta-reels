@@ -246,7 +246,7 @@ async fn validate_stages_offline_policy_before_any_script_and_requires_browser()
     fs::write(root.join("index.html"), "<script>fetch('/')</script>").unwrap();
     fs::write(
         &launch.hyperframes_cli,
-        r#"[ "$1" = check ] && [ "$2" = "$PWD" ] && [ "$3" = --json ] || exit 2
+        r#"[ "$CI" = 1 ] && [ "$1" = check ] && [ "$2" = "$PWD" ] && [ "$3" = --json ] || exit 2
 /usr/bin/grep -q 'Content-Security-Policy.*connect-src.*<script>' index.html || exit 3
 echo '{"ok":true,"browserSkipped":false}'"#,
     )

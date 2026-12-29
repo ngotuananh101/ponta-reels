@@ -92,7 +92,10 @@ impl RenderService {
     pub fn list_renders(&self, project: &str) -> AppResult<Vec<RenderJobView>> {
         self.list_renders_filtered(Some(project))
     }
-    pub(crate) fn list_renders_filtered(&self, project: Option<&str>) -> AppResult<Vec<RenderJobView>> {
+    pub(crate) fn list_renders_filtered(
+        &self,
+        project: Option<&str>,
+    ) -> AppResult<Vec<RenderJobView>> {
         self.db.with(|c| {
             let mut q = c.prepare("SELECT * FROM render_jobs WHERE (?1 IS NULL OR project_id=?1) ORDER BY created_at DESC,id DESC LIMIT 100")?;
             let rows = q.query_map([project], view)?;
@@ -154,11 +157,7 @@ impl RenderService {
                 };
                 let id = &job.job_id;
                 service.emit(&job);
-                let result = tokio::select! {
-                    biased;
-                    _ = signal.cancelled() => Err("CANCELLED"),
-                    result = tokio::time::timeout(Duration::from_millis(RENDER_TIMEOUT_MS as u64), service.run(&job)) => result.unwrap_or(Err("TIMEOUT")),
-                };
+                let result = service.run(&job, signal).await;
                 let finished = service.finish(id, result);
                 *service.worker.active.lock().unwrap() = None;
                 done.cancel();
@@ -198,7 +197,37 @@ impl RenderService {
         self.emit(&job);
         Ok(())
     }
-    async fn run(&self, job: &RenderJobView) -> Result<(), &'static str> {
+    async fn run(
+        &self,
+        job: &RenderJobView,
+        signal: CancellationToken,
+    ) -> Result<(), &'static str> {
+        let tmp = tempfile::Builder::new()
+            .prefix("render-")
+            .tempdir_in(&self.launch.cache_dir)
+            .map_err(|_| FAILED)?;
+        let deadline = Duration::from_millis(RENDER_TIMEOUT_MS as u64);
+        let result = tokio::select! {
+            biased;
+            _ = signal.cancelled() => Err("CANCELLED"),
+            result = tokio::time::timeout(deadline, self.run_in(job, tmp.path())) => result.unwrap_or(Err("TIMEOUT")),
+        };
+        // Dropping run_in kills the CLI. Chrome runs in a separate process group
+        // and exits on pipe closure. Keep its profile alive while it shuts down.
+        if matches!(result, Err("CANCELLED" | "TIMEOUT")) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        for delay in [20, 50, 100, 200, 400] {
+            match tokio::fs::remove_dir_all(tmp.path()).await {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(_) => tokio::time::sleep(Duration::from_millis(delay)).await,
+            }
+        }
+        // TempDir remains the last line of cleanup if this future is dropped.
+        result
+    }
+    async fn run_in(&self, job: &RenderJobView, tmp: &Path) -> Result<(), &'static str> {
         let id = &job.job_id;
         let launch = &self.launch;
         let (manifest, params, soft) = self
@@ -216,12 +245,8 @@ impl RenderService {
                 ))
             })
             .map_err(|_| INVALID)?;
-        let tmp = tempfile::Builder::new()
-            .prefix("render-")
-            .tempdir_in(&launch.cache_dir)
-            .map_err(|_| FAILED)?;
-        let dir = tmp.path().join("input");
-        let out = tmp.path().join("video.mp4");
+        let dir = tmp.join("input");
+        let out = tmp.join("video.mp4");
         self.store
             .materialize(&manifest, &dir)
             .map_err(|_| INVALID)?;
@@ -229,9 +254,9 @@ impl RenderService {
         let paths = manifest.files.iter().map(|f| f.path.clone()).collect();
         let composition = inspect_composition(&source, "index.html", &paths, Limits::default())
             .map_err(|_| INVALID)?;
-        check(launch, &dir, soft).await?;
+        check(launch, &dir, tmp, soft).await?;
         self.phase(id, "rendering")?;
-        let mut cmd = launch.command(&dir, tmp.path(), soft)?;
+        let mut cmd = launch.command(&dir, tmp, soft)?;
         cmd.args(hyperframes_render_args(&out, &params, soft));
         let last = std::sync::atomic::AtomicU8::new(0);
         execute(&mut cmd, false, &|percent| {

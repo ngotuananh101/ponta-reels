@@ -210,11 +210,18 @@ fn restrict_page(dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-async fn check(launch: &RenderLaunch, dir: &Path, software: bool) -> Result<(), &'static str> {
+async fn check(
+    launch: &RenderLaunch,
+    dir: &Path,
+    scratch: &Path,
+    software: bool,
+) -> Result<(), &'static str> {
     restrict_page(dir).map_err(|_| INVALID)?;
-    let home = tempfile::tempdir_in(&launch.cache_dir).map_err(|_| FAILED)?;
+    let home = tempfile::tempdir_in(scratch).map_err(|_| FAILED)?;
     let mut cmd = launch.command(dir, home.path(), software)?;
-    cmd.arg("check").arg(dir).arg("--json");
+    // Piped checks otherwise spawn a detached five-minute warmCheck server
+    // that outlives the job and recreates its temporary home.
+    cmd.env("CI", "1").arg("check").arg(dir).arg("--json");
     if software {
         cmd.arg("--no-browser-gpu");
     }
@@ -234,5 +241,5 @@ pub async fn validate_candidate(
     dir: &Path,
     signal: CancellationToken,
 ) -> Result<(), String> {
-    tokio::select! {biased; _=signal.cancelled()=>Err("CANCELLED".into()),result=check(launch,dir,false)=>result.map_err(|_|"INVALID_CANDIDATE".into())}
+    tokio::select! {biased; _=signal.cancelled()=>Err("CANCELLED".into()),result=check(launch,dir,&launch.cache_dir,false)=>result.map_err(|_|"INVALID_CANDIDATE".into())}
 }
