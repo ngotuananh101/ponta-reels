@@ -1,0 +1,30 @@
+@import 'tailwindcss';
+@import '@heroui/styles';
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  --background: #101113;
+  --foreground: #f0f2ed;
+  --surface: #151618;
+  --surface-secondary: #1b1c1f;
+  --overlay: #1b1c1f;
+  --default: #26272a;
+  --muted: #a6a7ad;
+  --border: #37383c;
+  --separator: #303135;
+  --field-background: #101113;
+  --field-border: #393a40;
+  --field-border-width: 1px;
+  --accent: #c6f264;
+  --accent-foreground: #17220c;
+  --focus: var(--accent);
+  --link: var(--accent);
+}
+
+@layer base {
+  body { background: var(--background); color: var(--foreground); }
+  :where(a, button, input, select, textarea):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+}
+
+.editor-surface { position: absolute; inset: 0; overflow: hidden; }
