@@ -90,8 +90,11 @@ impl RenderService {
         self.db.with(|c| get(c, id))
     }
     pub fn list_renders(&self, project: &str) -> AppResult<Vec<RenderJobView>> {
+        self.list_renders_filtered(Some(project))
+    }
+    pub(crate) fn list_renders_filtered(&self, project: Option<&str>) -> AppResult<Vec<RenderJobView>> {
         self.db.with(|c| {
-            let mut q = c.prepare("SELECT * FROM render_jobs WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT 100")?;
+            let mut q = c.prepare("SELECT * FROM render_jobs WHERE (?1 IS NULL OR project_id=?1) ORDER BY created_at DESC,id DESC LIMIT 100")?;
             let rows = q.query_map([project], view)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })

@@ -2,6 +2,7 @@ extern crate self as ponta_studio;
 
 pub mod ai;
 pub mod assets;
+mod commands;
 pub mod contracts;
 pub mod db;
 pub mod error;
@@ -19,7 +20,7 @@ pub fn crate_ready() -> bool {
     true
 }
 
-pub fn run() {}
+pub use commands::run;
 
 #[cfg(test)]
 mod tests {

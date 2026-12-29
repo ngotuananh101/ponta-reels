@@ -3,11 +3,24 @@
   "productName": "Ponta Studio",
   "version": "0.1.0",
   "identifier": "studio.ponta.desktop",
-  "build": {},
+  "build": {
+    "frontendDist": "../ui/dist",
+    "beforeBuildCommand": "corepack pnpm --filter @ponta/desktop-ui build"
+  },
   "app": {
-    "windows": [],
+    "windows": [
+      {
+        "label": "main",
+        "title": "Ponta Studio",
+        "width": 1340,
+        "height": 860,
+        "minWidth": 800,
+        "minHeight": 580,
+        "useHttpsScheme": true
+      }
+    ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; frame-src ponta-preview: https://ponta-preview.localhost; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {
