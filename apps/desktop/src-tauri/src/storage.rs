@@ -427,7 +427,7 @@ impl BlobStore {
         Ok(deleted)
     }
 
-    fn blob_path(&self, hash: &str) -> AppResult<PathBuf> {
+    pub(crate) fn blob_path(&self, hash: &str) -> AppResult<PathBuf> {
         if !is_blob_hash(hash) {
             return Err(AppError::new("INVALID_BLOB", "Invalid blob hash"));
         }
@@ -565,9 +565,6 @@ fn is_real_dir(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -576,7 +573,7 @@ fn is_real_dir(path: &Path) -> bool {
             return false;
         }
     }
-    true
+    meta.is_dir() && !meta.file_type().is_symlink()
 }
 
 /// Checks a `DirEntry` file type for a real directory. `file_type()` does not
@@ -607,7 +604,7 @@ fn is_real_dir_entry(path: &Path, file_type: &fs::FileType) -> bool {
 /// (`O_NOFOLLOW` on unix; `FILE_FLAG_OPEN_REPARSE_POINT` + reparse check on
 /// Windows). A missing file or a symlinked leaf both report `BLOB_NOT_FOUND`
 /// so callers cannot distinguish/traverse a link.
-fn open_blob(path: &Path) -> AppResult<File> {
+pub(crate) fn open_blob(path: &Path) -> AppResult<File> {
     // Refuse a symlinked/reparse shard directory above the leaf: `O_NOFOLLOW`
     // only covers the final path component.
     if let Some(parent) = path.parent() {

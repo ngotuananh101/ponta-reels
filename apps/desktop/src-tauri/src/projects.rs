@@ -314,7 +314,7 @@ fn bundle_too_large() -> AppError {
     AppError::new("BUNDLE_TOO_LARGE", "Bundle exceeds size limit")
 }
 
-fn revision(
+pub(crate) fn revision(
     conn: &Connection,
     project_id: &str,
     id: &str,

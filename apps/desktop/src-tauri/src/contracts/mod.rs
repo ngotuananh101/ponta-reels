@@ -22,7 +22,9 @@ pub mod composition;
 pub mod error;
 pub mod manifest;
 pub mod providers;
+mod render;
 pub mod source_policy;
+pub use render::RenderParameters;
 
 pub use ai_candidate::{build_ai_candidate, read_editable_sources, BuiltCandidate, SourceChange};
 pub use composition::{inspect_composition, normalize_relative, Composition, Limits};

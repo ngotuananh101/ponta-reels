@@ -29,7 +29,7 @@ pub fn resource_root() -> PathBuf {
     tauri_resource_dir()
 }
 
-fn environment_test_override(name: &str) -> Option<PathBuf> {
+pub(crate) fn environment_test_override(name: &str) -> Option<PathBuf> {
     if !cfg!(debug_assertions) {
         return None;
     }
@@ -61,7 +61,7 @@ pub fn node_binary() -> PathBuf {
     resource_root().join("node").join(node_relative())
 }
 
-fn node_relative() -> &'static str {
+pub(crate) fn node_relative() -> &'static str {
     if cfg!(target_os = "windows") {
         "node.exe"
     } else {
