@@ -15,7 +15,10 @@
     "build": "pnpm build:server && pnpm build:web",
     "smoke": "pnpm build:server && node dist/tests/render/smoke.js",
     "test:desktop": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
-    "build:desktop-agent": "pnpm --filter @ponta/desktop-agent build"
+    "build:desktop-agent": "node apps/desktop/scripts/build-agent.mjs",
+    "desktop:assets": "node apps/desktop/scripts/prepare-assets.mjs",
+    "desktop:runtimes": "node apps/desktop/scripts/fetch-runtimes.mjs",
+    "build:desktop": "cd apps/desktop/src-tauri && cargo tauri build"
   },
   "devDependencies": {
     "@hyperframes/player": "0.10.7",

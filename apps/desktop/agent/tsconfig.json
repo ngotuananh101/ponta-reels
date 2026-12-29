@@ -4,6 +4,6 @@
     "rootDir": "../../..",
     "noEmit": true
   },
-  "include": ["*.ts", "../../ai-agent/*.ts", "../../../packages/contracts/*.ts"],
+  "include": ["*.ts"],
   "exclude": ["dist", "node_modules"]
 }

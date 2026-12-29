@@ -3,9 +3,9 @@ import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { pipeline } from 'node:stream/promises';
-import { agentTask, aiCapability, aiWireBytes as maxWireBytes } from '../../../packages/contracts/ai.js';
-import type { AgentResult, AgentTask } from '../../../packages/contracts/ai.js';
-import { runAgent } from '../../ai-agent/main.js';
+import { agentTask, aiCapability, aiWireBytes as maxWireBytes } from './wire.js';
+import type { AgentResult, AgentTask } from './wire.js';
+import { runAgent } from './main.js';
 
 const messagesPath = '/v1/messages';
 type RelayTarget = { origin: string; port: number };

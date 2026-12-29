@@ -5,7 +5,7 @@
   "identifier": "studio.ponta.desktop",
   "build": {
     "frontendDist": "../ui/dist",
-    "beforeBuildCommand": "corepack pnpm --filter @ponta/desktop-ui build"
+    "beforeBuildCommand": { "cwd": "../ui", "script": "corepack pnpm build" }
   },
   "app": {
     "windows": [
@@ -24,10 +24,18 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "targets": [
+      "deb",
+      "rpm",
+      "nsis"
+    ],
+    "resources": {
+      "resources/": "resources/"
+    }
   }
 }

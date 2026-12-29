@@ -1,0 +1,32 @@
+{
+  "linux-x64": {
+    "node": {
+      "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz",
+      "sha256": "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb"
+    },
+    "browser": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/linux64/chrome-headless-shell-linux64.zip",
+      "sha256": "63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b"
+    },
+    "ffmpeg": {
+      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-28-13-27/ffmpeg-n8.1.4-54-gc9f829d653-linux64-gpl-8.1.tar.xz",
+      "sha256": "36c52e9476011fc7488035ac39f7586d8214e2a33df3d25737075cad9927f339"
+    },
+    "agent": "f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb"
+  },
+  "win32-x64": {
+    "node": {
+      "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip",
+      "sha256": "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f"
+    },
+    "browser": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/win64/chrome-headless-shell-win64.zip",
+      "sha256": "e935ea2d4633495b5e9ab7bc66bcd982806329c0ee9ecbafc1ac9596a3b34cdb"
+    },
+    "ffmpeg": {
+      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-28-13-27/ffmpeg-n8.1.4-54-gc9f829d653-win64-gpl-8.1.zip",
+      "sha256": "c01ee31c603e3793d9ac1f4f1a55b1d41e0b37f8f1802a8907d3d707f57b437a"
+    },
+    "agent": "fa797c1bc7d4a3511da42622bae53a2b7f1276ae328c668f2bfef44635301caa"
+  }
+}

@@ -1,0 +1,41 @@
+# Ponta Studio desktop
+
+Build on the target system. Use x64 Node 24.22.3, Corepack with the repository's pnpm 12.18.0, stable Rust and Tauri CLI 2.13.1. Install Tauri's platform prerequisites including WebKitGTK 4.1 on Linux or MSVC and WebView2 on Windows. Runtime preparation uses curl and tar, plus unzip and xz on Linux.
+
+Run from the repository root on Linux x64.
+
+~~~sh
+corepack pnpm install --frozen-lockfile
+corepack pnpm desktop:assets
+corepack pnpm desktop:runtimes --target linux-x64
+node apps/desktop/scripts/prepare-assets.mjs --check
+cargo install tauri-cli --version 2.13.1 --locked
+corepack pnpm build:desktop --no-bundle
+corepack pnpm build:desktop --bundles deb,rpm
+~~~
+
+On Windows x64 use the same installation and asset commands. Select the Windows runtimes and NSIS installer.
+
+~~~powershell
+corepack pnpm desktop:runtimes --target win32-x64
+corepack pnpm build:desktop --bundles nsis
+~~~
+
+The equivalent npm Tauri CLI can run from src-tauri with the same build flags. The build hook compiles the local UI. Never ship the executable alone. Include the full resources tree. The source checkout ignores generated binaries, runtime archives and build output.
+
+## Runtime inputs
+
+- Node 24.22.3, Chrome Headless Shell 158.0.8127.88 and FFmpeg/ffprobe n8.1.4-54-gc9f829d653 GPL (2026-12-28 build). The fetch script checks each archive against scripts/checksums.json before extraction. Review licenses and redistribution requirements before distribution.
+- HyperFrames CLI and player 0.10.7, GSAP 3.14.2, Claude Agent SDK 0.3.330 and Zod 4.1.12. Asset preparation copies production dependencies from the frozen install on the host and verifies the SDK executable against the same checksum file. Run it again after changing dependencies or the demo. The check compares template contents with the storage template manifest, including the synthesized WAV.
+- Debug builds accept PONTA_RESOURCES_DIR, PONTA_NODE_BIN, PONTA_HYPERFRAMES_DIR, PONTA_BROWSER_BIN, PONTA_FFMPEG_BIN and PONTA_FFPROBE_BIN. Use absolute paths. Release builds use packaged resources.
+
+## Verification
+
+Run the following after preparing assets and runtimes.
+
+~~~sh
+corepack pnpm test:desktop
+PONTA_REAL_SIDECAR=1 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test real_sidecar --test render_flow -- --nocapture
+~~~
+
+The Linux integration tests use a scripted gateway and synthetic credentials. Windows build/tests not executed in this environment. Verify reserved filenames, process tree cleanup, WebView2 preview protocol and ranges, NSIS installation and both GPU and software rendering on a Windows runner.

@@ -39,7 +39,9 @@ pub(crate) fn environment_test_override(name: &str) -> Option<PathBuf> {
 }
 
 fn tauri_resource_dir() -> PathBuf {
-    // Mirrors tauri.conf.json productName until T19 injects app.path().resource_dir().
+    if cfg!(debug_assertions) {
+        return Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    }
     static INFO: std::sync::OnceLock<tauri::utils::PackageInfo> = std::sync::OnceLock::new();
     let info = INFO.get_or_init(|| tauri::utils::PackageInfo {
         name: "Ponta Studio".into(),
@@ -50,7 +52,9 @@ fn tauri_resource_dir() -> PathBuf {
         description: "",
         crate_name: env!("CARGO_PKG_NAME"),
     });
-    tauri::utils::platform::resource_dir(info, &tauri::utils::Env::default()).unwrap_or_default()
+    tauri::utils::platform::resource_dir(info, &tauri::utils::Env::default())
+        .unwrap_or_default()
+        .join("resources")
 }
 
 /// Returns the Node binary used to run sidecars.
@@ -106,7 +110,8 @@ impl AgentLauncher {
     /// Creates a launcher for bundled resources under `root`.
     pub fn from_resources(root: &Path) -> Self {
         Self {
-            node: root.join("node").join(node_relative()),
+            node: environment_test_override("PONTA_NODE_BIN")
+                .unwrap_or_else(|| root.join("node").join(node_relative())),
             entry: root.join("agent").join("entrypoint.js"),
         }
     }
@@ -482,6 +487,10 @@ mod tests {
         std::env::set_var("PONTA_NODE_BIN", dir.path().join("custom-node"));
         assert_eq!(resource_root(), dir.path());
         assert_eq!(node_binary(), dir.path().join("custom-node"));
+        assert_eq!(
+            AgentLauncher::from_resources(dir.path()).node,
+            dir.path().join("custom-node")
+        );
         std::env::remove_var("PONTA_NODE_BIN");
         let expected = if cfg!(windows) {
             "node/node.exe"
