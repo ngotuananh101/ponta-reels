@@ -33,6 +33,8 @@ The equivalent npm Tauri CLI can run from src-tauri with the same build flags. T
 
 On Linux, startup defaults `WEBKIT_DISABLE_DMABUF_RENDERER` to `1` before initializing GTK/WebKit. This avoids a frozen WebKit surface after minimizing and restoring on affected graphics stacks. An explicitly supplied value is preserved. This setting applies to the desktop webview and leaves the MP4 rendering preference unchanged.
 
+If the selected provider key store is unavailable or contains invalid material, the app still opens for local project work. AI settings show a warning and operations requiring credentials remain blocked. Existing encrypted credentials and key files are preserved. Restore access to the original key store, then reopen the app to enable AI again.
+
 Run the following after preparing assets and runtimes.
 
 ~~~sh

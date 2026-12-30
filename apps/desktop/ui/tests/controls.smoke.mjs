@@ -35,6 +35,7 @@ const history = [
   { id: 'run-2', prompt: 'Older prompt', provider: other, state: 'succeeded', phase: '', sequence: 1, candidateId: null, appliedRevisionId: null, baseRevisionId: revision.id, errorCode: null, usage: null },
 ];
 let softwareRenderingOnly = false;
+let keyStoreError = null;
 let releaseSave;
 let releaseRun;
 let saves = 0;
@@ -42,8 +43,8 @@ await page.exposeFunction('desktopTestInvoke', async (command, args) => {
   calls.push({ command, args });
   switch (command) {
     case 'list_providers': return [gateway];
-    case 'list_provider_choices': return [gateway, other];
-    case 'get_settings': return { softwareRenderingOnly, keyFileFallback: false };
+    case 'list_provider_choices': return keyStoreError ? { testError: { code: keyStoreError, message: 'Secret key storage unavailable' } } : [gateway, other];
+    case 'get_settings': return { softwareRenderingOnly, keyFileFallback: false, keyStoreError };
     case 'create_provider':
       if (++saves === 1) {
         await new Promise(resolve => { releaseSave = resolve; });
@@ -173,6 +174,23 @@ try {
   await indexTab.waitFor();
   if (process.env.STUDIO_TEST_SCREENSHOT) await page.screenshot({ path: process.env.STUDIO_TEST_SCREENSHOT });
   console.log('PASS assistant prompt preservation, disabled selections, disclosures and file-tab keyboard controls');
+  for (const code of ['KEY_STORE_UNAVAILABLE', 'KEY_STORE_INVALID']) {
+    keyStoreError = code;
+    await page.goto(`${origin}controls-test#/settings/providers`);
+    await page.getByRole('alert').filter({ hasText: 'Mở lại ứng dụng sau khi khôi phục kho khóa.' }).waitFor();
+    await page.getByText('Existing gateway', { exact: true }).waitFor();
+    await page.goto(`${origin}controls-test#/projects/project-1/editor`);
+    await page.getByRole('alert').filter({ hasText: 'Bạn vẫn có thể biên tập và render trên máy.' }).waitFor();
+    await eventually(async () => await button('Gửi yêu cầu').isDisabled());
+    await page.getByText(history[0].prompt, { exact: true }).waitFor();
+    await page.getByRole('radio', { name: 'Nâng cao', exact: true }).click();
+    await page.getByRole('tab', { name: 'index.html', exact: true }).waitFor();
+    await button('EN').click();
+    await page.getByRole('alert').filter({ hasText: 'Reopen the app after restoring key storage.' }).waitFor();
+    await button('VI').click();
+    await page.getByRole('alert').filter({ hasText: 'Mở lại ứng dụng sau khi khôi phục kho khóa.' }).waitFor();
+  }
+  console.log('PASS key storage warnings, preserved AI history and offline editor in both languages');
   assert.deepEqual(errors, []);
   console.log('PASS no uncaught browser errors');
 } catch (error) {

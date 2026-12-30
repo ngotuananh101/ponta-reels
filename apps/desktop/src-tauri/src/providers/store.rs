@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, MutexGuard};
 /// Provider CRUD, versioning rules, and probe orchestration.
 pub struct ProviderService {
     db: Db,
-    key: SecretKey,
+    key: AppResult<SecretKey>,
     probe_lock: Arc<Mutex<()>>,
     worker: Arc<dyn ProbeRunner>,
     probe_deadline: Duration,
@@ -295,7 +295,7 @@ impl ProviderService {
             if !row.ready() || row.config_version != choice.config_version {
                 return Err(provider_changed());
             }
-            let secret = open_secret(&self.key.key, &row.id, row.kind, &row.sealed_secret)?;
+            let secret = open_secret(&self.secret_key()?.key, &row.id, row.kind, &row.sealed_secret)?;
             Ok(ProbeSnapshot {
                 id: row.id,
                 kind: row.kind,
@@ -308,6 +308,16 @@ impl ProviderService {
     }
 
     pub fn new(db: Db, key: SecretKey, worker: Arc<dyn ProbeRunner>) -> Self {
+        Self::with_key_status(db, Ok(key), worker)
+    }
+
+    // Keep provider metadata and offline project work accessible when the
+    // selected key store cannot be opened. Never manufacture a replacement key.
+    pub(crate) fn with_key_status(
+        db: Db,
+        key: AppResult<SecretKey>,
+        worker: Arc<dyn ProbeRunner>,
+    ) -> Self {
         Self {
             db,
             key,
@@ -316,6 +326,10 @@ impl ProviderService {
             probe_deadline: PROBE_DEADLINE,
             probe_grace: CANCEL_GRACE,
         }
+    }
+
+    fn secret_key(&self) -> AppResult<&SecretKey> {
+        self.key.as_ref().map_err(Clone::clone)
     }
 
     /// Shortens the probe deadline and cancellation grace for tests only.
@@ -345,6 +359,7 @@ impl ProviderService {
     }
 
     pub fn list_choices(&self) -> AppResult<Vec<ProviderChoice>> {
+        self.secret_key()?;
         self.db.with(|conn| {
             Ok(list_rows(conn, true)?
                 .iter()
@@ -386,7 +401,7 @@ impl ProviderService {
             }
         };
         let id = new_id();
-        let sealed = seal_secret(&self.key.key, &id, input.kind, &secret)?;
+        let sealed = seal_secret(&self.secret_key()?.key, &id, input.kind, &secret)?;
         let now = now_ms();
         self.write(|conn| {
             conn.execute(
@@ -413,7 +428,7 @@ impl ProviderService {
             let row = read_provider(conn, id)?;
             let next = resolve_update(&row, patch)?;
             let sealed = match &next.secret {
-                Some(secret) => Some(seal_secret(&self.key.key, &row.id, next.kind, secret)?),
+                Some(secret) => Some(seal_secret(&self.secret_key()?.key, &row.id, next.kind, secret)?),
                 None => None,
             };
             let bump: i64 = i64::from(next.changed);
@@ -448,6 +463,7 @@ impl ProviderService {
     }
 
     pub fn set_default_provider(&self, id: &str) -> AppResult<ProviderSettings> {
+        self.secret_key()?;
         self.write(|conn| {
             let row = read_provider(conn, id)?;
             if !row.ready() {
@@ -482,7 +498,7 @@ impl ProviderService {
             if !row.enabled {
                 return Err(provider_changed());
             }
-            let secret = open_secret(&self.key.key, &row.id, row.kind, &row.sealed_secret)?;
+            let secret = open_secret(&self.secret_key()?.key, &row.id, row.kind, &row.sealed_secret)?;
             Ok((
                 ProbeSnapshot {
                     id: row.id,
@@ -687,6 +703,74 @@ mod tests {
         harness_with(FakeRunner::with_handler(|_, _| {
             super::super::probe::verified_status()
         }))
+    }
+
+    #[tokio::test]
+    async fn unavailable_key_keeps_metadata_and_blocks_credential_operations_without_writes() {
+        let h = harness();
+        let provider = h.service.create_provider(claude_create()).unwrap();
+        h.service.test_provider(&provider.id).await.unwrap();
+        h.service.set_default_provider(&provider.id).unwrap();
+        let before = serde_json::to_value(h.service.get_provider(&provider.id).unwrap()).unwrap();
+        let sealed_before: String =
+            h.db.with(|c| {
+                Ok(c.query_row(
+                    "SELECT sealed_secret FROM providers WHERE id=?1",
+                    [&provider.id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        let calls = h.runner.calls();
+        for code in ["KEY_STORE_UNAVAILABLE", "KEY_STORE_INVALID"] {
+            let service = ProviderService::with_key_status(
+                h.db.clone(),
+                Err(AppError::new(code, "Secret key storage unavailable")),
+                h.runner.clone(),
+            );
+            assert_eq!(service.list_providers().unwrap().len(), 1);
+            assert_eq!(service.list_choices().unwrap_err().code, code);
+            assert_eq!(
+                service.create_provider(claude_create()).unwrap_err().code,
+                code
+            );
+            assert_eq!(
+                service
+                    .update_provider(&provider.id, patch(json!({"secret": "replacement"})))
+                    .unwrap_err()
+                    .code,
+                code
+            );
+            assert_eq!(
+                service.set_default_provider(&provider.id).unwrap_err().code,
+                code
+            );
+            assert_eq!(
+                expect_err(service.test_provider(&provider.id).await)
+                    .await
+                    .code,
+                code
+            );
+            let choice = h.service.list_choices().unwrap().remove(0);
+            assert_eq!(service.edit_snapshot(&choice).unwrap_err().code, code);
+            assert_eq!(
+                serde_json::to_value(service.get_provider(&provider.id).unwrap()).unwrap(),
+                before
+            );
+            let sealed: String =
+                h.db.with(|c| {
+                    Ok(c.query_row(
+                        "SELECT sealed_secret FROM providers WHERE id=?1",
+                        [&provider.id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(sealed, sealed_before);
+        }
+        assert_eq!(h.runner.calls(), calls);
+        h.service.test_provider(&provider.id).await.unwrap();
+        assert_eq!(h.runner.calls(), calls + 1);
     }
 
     fn claude_create() -> CreateProvider {

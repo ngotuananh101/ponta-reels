@@ -11,7 +11,11 @@ export function useText(): (vi: string, en: string) => string {
 export function Problem({ error }: { error: unknown }) {
   const t = useText();
   if (!error) return null;
-  const message = error instanceof RequestError && error.status === 409
+  const keyUnavailable = error instanceof RequestError && ['KEY_STORE_UNAVAILABLE', 'KEY_STORE_INVALID'].includes(error.code);
+  const message = keyUnavailable
+    ? t('Không đọc được kho khóa AI. Bạn vẫn có thể biên tập và render trên máy. Mở lại ứng dụng sau khi khôi phục kho khóa. Giữ nguyên các tệp khóa hiện có.',
+      'AI key storage could not be read. You can still edit and render locally. Reopen the app after restoring key storage. Keep existing key files intact.')
+    : error instanceof RequestError && error.status === 409
     ? t('Dữ liệu đã thay đổi hoặc đang có lệnh render. Thay đổi chưa lưu vẫn được giữ.', 'Data changed or a render is in progress. Unsaved changes were kept.')
     : error instanceof Error ? error.message : t('Không thể hoàn thành yêu cầu.', 'Could not complete the request.');
   return <Alert status="danger" role="alert" className="[overflow-wrap:anywhere]"><Alert.Indicator /><Alert.Content>

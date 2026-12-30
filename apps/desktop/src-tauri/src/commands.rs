@@ -44,6 +44,7 @@ struct AppState {
     preview: PreviewRegistry,
     preview_data: PreviewDeps,
     fallback: bool,
+    key_store_error: Option<String>,
     shutdown: CancellationToken,
     mutations: tokio::sync::Mutex<()>,
     closing: AtomicBool,
@@ -53,7 +54,7 @@ impl AppState {
     fn open(
         data: &Path,
         resources: &Path,
-        key: SecretKey,
+        key: AppResult<SecretKey>,
         events: Arc<dyn EventSink>,
         launch: RenderLaunch,
     ) -> AppResult<Self> {
@@ -66,13 +67,14 @@ impl AppState {
         let assets = AssetService::new(db.clone(), store.clone());
         let preview_data = PreviewDeps::load(db.clone(), store.clone(), resources)
             .map_err(|_| AppError::new("MISSING_RESOURCES", "Preview resources unavailable"))?;
-        let fallback = key.fallback;
+        let fallback = key.as_ref().is_ok_and(|key| key.fallback);
+        let key_store_error = key.as_ref().err().map(|error| error.code.clone());
         let proxy = Arc::new(ProviderProxy::new(Arc::new(ReqwestDialer)));
         let agent = relay_agent(
             proxy.clone(),
             Arc::new(AgentLauncher::from_resources(resources)),
         );
-        let providers = Arc::new(ProviderService::new(
+        let providers = Arc::new(ProviderService::with_key_status(
             db.clone(),
             key,
             Arc::new(RelayProbeRunner::new(proxy.clone(), agent.clone())),
@@ -97,6 +99,7 @@ impl AppState {
             preview: PreviewRegistry::default(),
             preview_data,
             fallback,
+            key_store_error,
             shutdown: CancellationToken::new(),
             mutations: Default::default(),
             closing: AtomicBool::new(false),
@@ -104,7 +107,7 @@ impl AppState {
         })
     }
     fn settings(&self) -> AppResult<Value> {
-        self.db.with(|c| Ok(json!({"softwareRenderingOnly":db::software_rendering_only(c)?,"keyFileFallback":self.fallback})))
+        self.db.with(|c| Ok(json!({"softwareRenderingOnly":db::software_rendering_only(c)?,"keyFileFallback":self.fallback,"keyStoreError":self.key_store_error})))
     }
     fn set_software(&self, value: bool) -> AppResult<()> {
         self.db
@@ -438,7 +441,7 @@ pub fn run() {
                 &FileKeyStore {
                     path: data.join("provider.key"),
                 },
-            )?;
+            );
             let mut launch = RenderLaunch::from_resources(&root);
             launch.cache_dir = cache;
             launch.config_dir = data.clone();
@@ -542,6 +545,59 @@ mod tests {
         fn emit(&self, _: &str, _: Value) {}
     }
     #[tokio::test]
+    async fn offline_projects_remain_usable_when_provider_key_is_unavailable() {
+        for code in ["KEY_STORE_UNAVAILABLE", "KEY_STORE_INVALID"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            fs::create_dir(root.join("preview")).unwrap();
+            for name in ["player.js", "runtime.js"] {
+                fs::write(root.join("preview").join(name), []).unwrap();
+            }
+            let state = AppState::open(
+                root,
+                root,
+                Err(AppError::new(code, "Secret key storage unavailable")),
+                Arc::new(Sink),
+                RenderLaunch::from_resources(root),
+            )
+            .unwrap();
+            assert_eq!(state.settings().unwrap()["keyStoreError"], code);
+            assert_eq!(state.settings().unwrap()["keyFileFallback"], false);
+            state.set_software(true).unwrap();
+            assert_eq!(state.settings().unwrap()["softwareRenderingOnly"], true);
+            let projects = ProjectService::new(
+                state.db.clone(),
+                BlobStore::new(root.join("blobs")).unwrap(),
+            );
+            let p = projects.create_project("Offline").unwrap();
+            let mut revision = state
+                .projects
+                .get_revision(&p.id, &p.current_revision_id)
+                .unwrap();
+            revision
+                .files
+                .insert("styles.css".into(), "/* saved offline */".into());
+            let saved = state
+                .projects
+                .create_revision(&p.id, &revision.id, revision.files, revision.assets)
+                .unwrap();
+            assert_eq!(
+                state.projects.get_revision(&p.id, &saved.id).unwrap().files["styles.css"],
+                "/* saved offline */"
+            );
+            let grant = state.preview.issue_revision(&p.id, &saved.id);
+            assert!(!grant.is_empty());
+            assert!(!state
+                .projects
+                .export_zip(&p.id, &saved.id)
+                .unwrap()
+                .is_empty());
+            assert_eq!(state.providers.list_choices().unwrap_err().code, code);
+            assert!(!state.active_work().unwrap());
+            state.shutdown_now().await.unwrap();
+        }
+    }
+    #[tokio::test]
     async fn offline_startup_settings_and_shutdown() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -560,10 +616,10 @@ mod tests {
         let s = AppState::open(
             root,
             root,
-            SecretKey {
+            Ok(SecretKey {
                 key: [9; 32].into(),
                 fallback: false,
-            },
+            }),
             Arc::new(Sink),
             launch,
         )

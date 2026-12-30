@@ -57,7 +57,7 @@ export function ProviderSettingsPage() {
   const t = useText();
   const client = useQueryClient();
   const providers = useQuery({ queryKey: ['provider-settings'], queryFn: () => api<ProviderSettings[]>('list_providers') });
-  const settings = useQuery({ queryKey: ['settings'], queryFn: () => api<{ keyFileFallback: boolean }>('get_settings') });
+  const settings = useQuery({ queryKey: ['settings'], queryFn: () => api<{ keyFileFallback: boolean; keyStoreError?: string | null }>('get_settings') });
 
   const [editing, setEditing] = useState<ProviderSettings | 'new'>();
   const [kind, setKind] = useState<ProviderKind>('claude_api');
@@ -106,6 +106,8 @@ export function ProviderSettingsPage() {
 
       {providers.isPending && <Loading>{t('Đang tải kết nối…', 'Loading connections…')}</Loading>}
       <Problem error={providers.error} />
+      <Problem error={settings.error} />
+      <Problem error={settings.data?.keyStoreError ? new RequestError(settings.data.keyStoreError, 'Secret key storage unavailable') : undefined} />
       {settings.data?.keyFileFallback && <p role="status">{t("Không có kho khóa hệ thống. Khóa mã hóa được lưu trong tệp riêng trên máy.", "System key storage is unavailable. The encryption key is stored in a private local file.")}</p>}
       {failure?.result.code === "UNREACHABLE" && <p role="alert">{t("Không thể kết nối AI. Kiểm tra mạng rồi thử lại.", "AI is offline. Check your network and try again.")}</p>}
       <Problem error={error} />
