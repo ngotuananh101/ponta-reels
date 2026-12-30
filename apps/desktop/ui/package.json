@@ -5,7 +5,8 @@
   "scripts": {
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:controls": "node tests/controls.smoke.mjs"
   },
   "dependencies": {
     "@heroui/react": "3.2.8",

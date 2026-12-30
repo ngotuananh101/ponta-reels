@@ -1,13 +1,15 @@
 import { Button } from '@heroui/react/button';
 import { Input } from '@heroui/react/input';
+import { Label } from '@heroui/react/label';
+import { ListBox } from '@heroui/react/list-box';
+import { Select } from '@heroui/react/select';
+import { TextField } from '@heroui/react/textfield';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useId, useRef, useState } from 'react';
 import type { ProviderField, ProviderFieldErrors, ProviderKind, ProviderSettings } from './types';
 import type { ProbeFailure, ProbeStatus } from './types';
 import { api, RequestError } from './bridge';
 import { Loading, PageIntro, Problem, useText } from './ui';
-
-export const selectStyle = 'w-full min-w-0 rounded-md border border-separator bg-surface-secondary p-2 text-sm text-foreground';
 
 function fieldMessage(code: string, t: ReturnType<typeof useText>) {
   switch (code) {
@@ -65,18 +67,18 @@ export function ProviderSettingsPage() {
   const [notice, setNotice] = useState('');
   const [failure, setFailure] = useState<{ id: string; version: number; result: ProbeFailure }>();
   const lock = useRef(false);
-  const credential = useRef<HTMLInputElement>(null);
+  const [credential, setCredential] = useState('');
   const formId = useId();
   function input(name: ProviderField) {
-    return { id: `${formId}-${name}`, name, 'aria-invalid': !!errors[name],
-      'aria-describedby': errors[name] ? `${formId}-${name}-error` : undefined };
+    return { id: `${formId}-${name}`, name, isInvalid: !!errors[name], isDisabled: busy,
+      ...(errors[name] ? { 'aria-describedby': `${formId}-${name}-error` } : {}) };
   }
   function feedback(name: ProviderField) {
     const code = errors[name];
     return code && <span id={`${formId}-${name}-error`} role="alert" className="text-xs text-danger">{fieldMessage(code, t)}</span>;
   }
   function edit(value: ProviderSettings | 'new') {
-    if (credential.current) credential.current.value = '';
+    setCredential('');
     setErrors({});
     setEditing(value); setKind(value === 'new' ? 'claude_api' : value.kind); setError(undefined); setNotice('');
   }
@@ -119,7 +121,7 @@ export function ProviderSettingsPage() {
           setErrors({});
           const fields = new FormData(event.currentTarget);
           const secret = String(fields.get('secret') ?? '');
-          if (credential.current) credential.current.value = '';
+          setCredential('');
           const common = { kind, label: String(fields.get('label')).trim(), model: String(fields.get('model')).trim() };
           const endpoint = kind === 'anthropic_gateway' ? { baseUrl: String(fields.get('baseUrl')).trim(), authHeader: String(fields.get('authHeader')) }
             : previous ? { baseUrl: null, authHeader: 'x-api-key' } : {};
@@ -128,46 +130,52 @@ export function ProviderSettingsPage() {
         }}>
           <h3 className="font-semibold">{previous ? t('Sửa kết nối', 'Edit connection') : t('Kết nối mới', 'New connection')}</h3>
           <fieldset disabled={busy} className="grid min-w-0 gap-3 sm:grid-cols-2">
-            <div className="grid content-start gap-1 text-sm">
-              <label htmlFor={`${formId}-label`}>{t('Tên kết nối', 'Connection name')}</label>
-              <Input {...input('label')} defaultValue={previous?.label} required maxLength={100} />{feedback('label')}
-            </div>
-            <div className="grid content-start gap-1 text-sm">
-              <label htmlFor={`${formId}-kind`}>{t('Loại kết nối', 'Connection type')}</label>
-              <select {...input('kind')} className={selectStyle} value={kind} onChange={event => {
-                setKind(event.target.value === 'anthropic_gateway' ? 'anthropic_gateway' : 'claude_api');
-                if (credential.current) credential.current.value = '';
-                setErrors({});
-              }}><option value="claude_api">Claude API</option><option value="anthropic_gateway">Anthropic-compatible gateway</option></select>
+            <TextField {...input('label')} defaultValue={previous?.label ?? ''} isRequired maxLength={100}>
+              <Label>{t('Tên kết nối', 'Connection name')}</Label>
+              <Input />{feedback('label')}
+            </TextField>
+            <Select {...input('kind')} className="min-w-0" value={kind} isRequired onChange={key => {
+              if (key !== 'claude_api' && key !== 'anthropic_gateway') return;
+              setKind(key);
+              setCredential('');
+              setErrors({});
+            }}>
+              <Label>{t('Loại kết nối', 'Connection type')}</Label>
+              <Select.Trigger><Select.Value className="truncate" /><Select.Indicator /></Select.Trigger>
+              <Select.Popover><ListBox>
+                <ListBox.Item id="claude_api">Claude API<ListBox.ItemIndicator /></ListBox.Item>
+                <ListBox.Item id="anthropic_gateway">Anthropic-compatible gateway<ListBox.ItemIndicator /></ListBox.Item>
+              </ListBox></Select.Popover>
               {feedback('kind')}
-            </div>
+            </Select>
             {kind === 'anthropic_gateway' && <>
-              <div className="grid min-w-0 content-start gap-1 text-sm">
-                <label htmlFor={`${formId}-baseUrl`}>Gateway HTTPS URL</label>
-                <Input {...input('baseUrl')} type="url" defaultValue={previous?.baseUrl ?? ''} placeholder="https://gateway.example.com" required maxLength={512} />
+              <TextField {...input('baseUrl')} type="url" defaultValue={previous?.baseUrl ?? ''} isRequired maxLength={512}>
+                <Label>Gateway HTTPS URL</Label>
+                <Input placeholder="https://gateway.example.com" />
                 {feedback('baseUrl')}
                 <span className="text-xs text-muted">{t('URL gốc HTTPS công khai, không kèm /v1/messages, thông tin đăng nhập, ? hoặc #.', 'Public HTTPS base URL without /v1/messages, credentials, ? or #.')}</span>
-              </div>
-              <div className="grid min-w-0 content-start gap-1 text-sm">
-                <label htmlFor={`${formId}-authHeader`}>{t('Xác thực', 'Authentication')}</label>
-                <select {...input('authHeader')} className={selectStyle} defaultValue={previous?.authHeader ?? 'x-api-key'}>
-                  <option value="x-api-key">API Key (x-api-key)</option><option value="bearer">Bearer Token</option>
-                </select>{feedback('authHeader')}
-              </div>
+              </TextField>
+              <Select {...input('authHeader')} className="min-w-0" defaultValue={previous?.authHeader ?? 'x-api-key'} isRequired onChange={() => setErrors(current => { const next = { ...current }; delete next.authHeader; return next; })}>
+                <Label>{t('Xác thực', 'Authentication')}</Label>
+                <Select.Trigger><Select.Value className="truncate" /><Select.Indicator /></Select.Trigger>
+                <Select.Popover><ListBox>
+                  <ListBox.Item id="x-api-key">API Key (x-api-key)<ListBox.ItemIndicator /></ListBox.Item>
+                  <ListBox.Item id="bearer">Bearer Token<ListBox.ItemIndicator /></ListBox.Item>
+                </ListBox></Select.Popover>
+                {feedback('authHeader')}
+              </Select>
             </>}
-            <div className="grid min-w-0 content-start gap-1 text-sm">
-              <label htmlFor={`${formId}-model`}>Model ID</label>
-              <Input key={kind} {...input('model')} defaultValue={previous?.kind === kind ? previous.model : kind === 'claude_api' ? 'claude-opus-5-5' : ''}
-                placeholder={kind === 'anthropic_gateway' ? 'agentrouter/deepseek-v4.1-flash' : ''} required maxLength={160} />{feedback('model')}
-            </div>
-            <div className="grid min-w-0 content-start gap-1 text-sm">
-              <label htmlFor={`${formId}-secret`}>{t('Khóa truy cập', 'API credential')}</label>
-              <Input ref={credential} {...input('secret')} type="password" autoComplete="new-password" required={!previous || kind !== previous.kind} maxLength={4096}
-                placeholder={previous?.kind === kind ? t('Để trống nếu không đổi khóa', 'Leave blank to keep the credential') : ''} />{feedback('secret')}
-            </div>
+            <TextField key={kind} {...input('model')} defaultValue={previous?.kind === kind ? previous.model : kind === 'claude_api' ? 'claude-opus-5-5' : ''} isRequired maxLength={160}>
+              <Label>Model ID</Label>
+              <Input placeholder={kind === 'anthropic_gateway' ? 'agentrouter/deepseek-v4.1-flash' : ''} />{feedback('model')}
+            </TextField>
+            <TextField {...input('secret')} value={credential} onChange={setCredential} type="password" autoComplete="new-password" isRequired={!previous || kind !== previous.kind} maxLength={4096}>
+              <Label>{t('Khóa truy cập', 'API credential')}</Label>
+              <Input placeholder={previous?.kind === kind ? t('Để trống nếu không đổi khóa', 'Leave blank to keep the credential') : ''} />{feedback('secret')}
+            </TextField>
           </fieldset>
           <p className="text-xs text-muted">{t('Đổi loại kết nối, địa chỉ hoặc cách xác thực cần nhập khóa mới. Ô khóa được xóa sau mỗi lần gửi.', 'Changing the connection type, URL or authentication requires a new credential. The credential field clears after each submission.')}</p>
-          <div className="flex flex-wrap gap-2"><Button size="sm" type="submit" isDisabled={busy}>{t('Lưu kết nối', 'Save connection')}</Button><Button size="sm" variant="ghost" isDisabled={busy} onPress={() => { setEditing(undefined); setErrors({}); setError(undefined); }}>{t('Đóng', 'Close')}</Button></div>
+          <div className="flex flex-wrap gap-2"><Button size="sm" type="submit" isDisabled={busy}>{t('Lưu kết nối', 'Save connection')}</Button><Button size="sm" variant="ghost" isDisabled={busy} onPress={() => { setEditing(undefined); setCredential(''); setErrors({}); setError(undefined); }}>{t('Đóng', 'Close')}</Button></div>
         </form>}
         <p className="text-xs text-muted">{t('Kiểm tra chỉ gửi dữ liệu giả lập, không gửi mã dự án. Nhà cung cấp có thể tính phí.', 'Verification sends synthetic data only, never project source. Provider charges may apply.')}</p>
         <ul className="grid gap-3">{providers.data.map(provider => <li key={provider.id} className="grid min-w-0 gap-3 rounded-lg border border-separator bg-surface p-4">

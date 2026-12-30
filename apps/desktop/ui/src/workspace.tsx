@@ -1,5 +1,6 @@
 import { Button } from '@heroui/react/button';
 import { Card } from '@heroui/react/card';
+import { Checkbox } from '@heroui/react/checkbox';
 import { Chip } from '@heroui/react/chip';
 import { Input } from '@heroui/react/input';
 import { Label } from '@heroui/react/label';
@@ -7,7 +8,7 @@ import { Label } from '@heroui/react/label';
 import { SearchField } from '@heroui/react/search-field';
 import { Table } from '@heroui/react/table';
 import { TextField } from '@heroui/react/textfield';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
@@ -130,6 +131,9 @@ export function Assets() {
   const [error, setError] = useState<unknown>();
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState('');
+  const fileInput = useRef<HTMLInputElement>(null);
+  const fileDescriptionId = useId();
+  const [fileName, setFileName] = useState('');
   async function upload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
@@ -141,6 +145,7 @@ export function Assets() {
       if (!(file instanceof File) || file.size > 32 * 1024 * 1024) throw new Error(t('Chọn tệp tối đa 32 MiB.', 'Select a file up to 32 MiB.'));
       await api('upload_asset', { name: file.name, bytes: Array.from(new Uint8Array(await file.arrayBuffer())) });
       form.reset();
+      setFileName('');
       await client.invalidateQueries({ queryKey });
     } catch (error) { setError(error); } finally { setBusy(false); }
   }
@@ -158,8 +163,12 @@ export function Assets() {
     </PageIntro>
     <Card className="border border-separator shadow-none"><Card.Content>
       <form className="flex flex-wrap items-end gap-3" onSubmit={upload}>
-        <label className="grid min-w-0 gap-1 text-sm">{t('Tệp media', 'Media file')}<input className="w-full rounded-lg border border-separator bg-field-background px-2 py-1.5 file:mr-2 file:cursor-pointer file:rounded-sm file:bg-default file:px-2 file:py-1 file:text-foreground" type="file" name="file" required /></label>
-        <Button type="submit" isPending={busy}>{t('Tải lên', 'Upload')}</Button>
+        <div className="grid min-w-0 gap-1 text-sm">
+          <Input ref={fileInput} className="hidden" type="file" name="file" aria-label={t('Tệp media', 'Media file')} tabIndex={-1} disabled={busy} onChange={event => setFileName(event.target.files?.[0]?.name ?? '')} />
+          <Button variant="secondary" isDisabled={busy} aria-describedby={fileDescriptionId} onPress={() => fileInput.current?.click()}>{t('Chọn tệp media', 'Choose media file')}</Button>
+          <span id={fileDescriptionId} role="status" className="max-w-80 truncate text-xs text-muted" title={fileName}>{fileName || t('Chưa chọn tệp', 'No file selected')}</span>
+        </div>
+        <Button type="submit" isPending={busy} isDisabled={!fileName}>{t('Tải lên', 'Upload')}</Button>
       </form>
     </Card.Content></Card>
     <Problem error={error ?? query.error} />
@@ -296,9 +305,13 @@ function SoftwareRendering() {
   const t = useText();
   const settings = useQuery({ queryKey: ['settings'], queryFn: () => api<{ softwareRenderingOnly: boolean }>('get_settings') });
   const [error, setError] = useState<unknown>();
-  return <div><label className="inline-flex gap-2 text-sm"><input type="checkbox" disabled={!settings.data}
-    checked={settings.data?.softwareRenderingOnly ?? false} onChange={event => {
+  const [busy, setBusy] = useState(false);
+  return <div><Checkbox isDisabled={!settings.data || busy}
+    isSelected={settings.data?.softwareRenderingOnly ?? false} onChange={value => {
       setError(undefined);
-      void api('set_software_rendering_only', { value: event.target.checked }).then(() => settings.refetch()).catch(setError);
-    }} />{t('Chỉ render bằng CPU', 'Use software rendering only')}</label><Problem error={error ?? settings.error} /></div>;
+      setBusy(true);
+      void api('set_software_rendering_only', { value }).then(() => settings.refetch()).catch(setError).finally(() => setBusy(false));
+    }}>
+      <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control><Label>{t('Chỉ render bằng CPU', 'Use software rendering only')}</Label></Checkbox.Content>
+    </Checkbox><Problem error={error ?? settings.error} /></div>;
 }

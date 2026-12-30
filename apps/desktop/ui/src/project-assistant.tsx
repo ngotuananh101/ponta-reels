@@ -1,5 +1,10 @@
 import { Button } from '@heroui/react/button';
 import { Chip } from '@heroui/react/chip';
+import { Disclosure } from '@heroui/react/disclosure';
+import { Label } from '@heroui/react/label';
+import { ListBox } from '@heroui/react/list-box';
+import { Select } from '@heroui/react/select';
+import { TextField } from '@heroui/react/textfield';
 import { TextArea } from '@heroui/react/textarea';
 import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
@@ -7,7 +12,6 @@ import { Link } from 'react-router-dom';
 import type { SourceChange } from './types';
 import type { AiRunView } from './types';
 import type { ProviderChoice } from './types';
-import { selectStyle } from './provider-settings';
 import { api, RequestError, previewUrl } from './bridge';
 import { Problem, useText } from './ui';
 
@@ -96,28 +100,34 @@ export function ProjectAssistant({ projectId, baseRevisionId, serverRevisionId, 
     <div className="grow space-y-3 p-3 text-xs">
         <Problem error={choices.error} /><Problem error={runs.error} />
         {run?.errorCode === 'PROVIDER_UNREACHABLE' && <p role="alert">{t('Mất kết nối AI. Bạn vẫn có thể biên tập và render trên máy.', 'AI is offline. Editing and rendering still work locally.')}</p>}
-        {!!history.length && <button type="button" className="text-danger" disabled={!!pending} onClick={() => {
+        {!!history.length && <Button size="sm" variant="danger-soft" isDisabled={!!pending} onPress={() => {
           if (confirm(t('Hủy tác vụ AI và xóa vĩnh viễn lịch sử cùng các đề xuất của dự án?', 'Cancel AI work and permanently delete this project’s requests and proposals?'))) void perform('clear', async () => {
             await api('clear_ai_history', { projectId }); setPreview(undefined); setSelectedRunId('');
             client.removeQueries({ queryKey: ['ai-candidate', projectId] }); await client.resetQueries({ queryKey: runKey });
           });
-        }}>{t('Xóa lịch sử AI', 'Clear AI history')}</button>}
+        }}>{t('Xóa lịch sử AI', 'Clear AI history')}</Button>}
 
         {<Link className="text-accent hover:underline" to="/settings/providers" onClick={event => { if (!canLeave()) event.preventDefault(); }}>{t('Cài đặt kết nối AI', 'AI connection settings')}</Link>}
         {choices.data && !choices.data.length && <p>{t('Chưa có kết nối đã xác minh.', 'No verified connections yet.')}</p>}
         <Problem error={error} />
-        {!!history.length && <label className="grid gap-1">{t('Lượt chỉnh sửa', 'Edit run')}
-          <select className={selectStyle} value={run?.id ?? ''} disabled={!!pending} onChange={event => { setSelectedRunId(event.target.value); setPreview(undefined); setError(undefined); }}>
-            {history.map(value => <option value={value.id} key={value.id}>{value.prompt ? `${value.prompt.slice(0, 55)}${value.prompt.length > 55 ? '…' : ''}` : value.provider.label} · {value.id.slice(0, 8)}{active(value) ? ` · ${t('Đang chạy', 'Active')}` : ''}</option>)}
-          </select></label>}
-        {runs.hasNextPage && <button type="button" className="text-accent" disabled={runs.isFetching || !!pending} onClick={() => void runs.fetchNextPage()}>{t('Tải thêm lượt cũ', 'Load older runs')}</button>}
+        {!!history.length && <Select className="min-w-0" value={run?.id ?? null} isDisabled={!!pending} onChange={key => {
+          if (typeof key === 'string') { setSelectedRunId(key); setPreview(undefined); setError(undefined); }
+        }}>
+          <Label>{t('Lượt chỉnh sửa', 'Edit run')}</Label>
+          <Select.Trigger><Select.Value className="truncate" /><Select.Indicator /></Select.Trigger>
+          <Select.Popover><ListBox items={history}>{value => {
+            const label = `${value.prompt ? `${value.prompt.slice(0, 55)}${value.prompt.length > 55 ? '…' : ''}` : value.provider.label} · ${value.id.slice(0, 8)}${active(value) ? ` · ${t('Đang chạy', 'Active')}` : ''}`;
+            return <ListBox.Item id={value.id} textValue={label}>{label}<ListBox.ItemIndicator /></ListBox.Item>;
+          }}</ListBox></Select.Popover>
+        </Select>}
+        {runs.hasNextPage && <Button size="sm" variant="ghost" isDisabled={runs.isFetching || !!pending} onPress={() => void runs.fetchNextPage()}>{t('Tải thêm lượt cũ', 'Load older runs')}</Button>}
         {run && <div className="min-w-0 space-y-2 rounded-lg border border-separator bg-surface-secondary p-3">
           {run.prompt && <div className="space-y-1">
             <div className="flex flex-wrap items-center justify-between gap-1">
               <strong>{t('Yêu cầu của bạn', 'Your request')}</strong>
-              <button type="button" className="text-accent disabled:text-muted" disabled={!!pending || !!prompt || !provider} onClick={() => {
+              <Button size="sm" variant="ghost" isDisabled={!!pending || !!prompt || !provider} onPress={() => {
                 if (provider && run.prompt && !prompt) { setPinnedConnection(connectionVersion(provider)); setPrompt(run.prompt); }
-              }}>{t('Dùng lại yêu cầu', 'Reuse request')}</button>
+              }}>{t('Dùng lại yêu cầu', 'Reuse request')}</Button>
             </div>
             <p className="max-h-52 overflow-y-auto whitespace-pre-wrap wrap-anywhere text-sm">{run.prompt}</p>
           </div>}
@@ -132,13 +142,16 @@ export function ProjectAssistant({ projectId, baseRevisionId, serverRevisionId, 
           {candidate.data && (() => {
             const proposed = candidate.data;
             return <>
-              <details><summary className="cursor-pointer font-medium">{t('Xem thay đổi mã nguồn', 'Review source changes')} ({proposed.changes.length})</summary>
-                <div className="mt-2 max-h-64 space-y-2 overflow-auto">{proposed.changes.map(change => <details key={change.path} className="rounded border border-separator p-2">
-                  <summary className="cursor-pointer break-all">{change.path} · {change.before === null ? t('Thêm', 'Added') : change.after === null ? t('Xóa', 'Removed') : t('Sửa', 'Modified')}</summary>
+              <Disclosure>
+                <Disclosure.Heading><Disclosure.Trigger className="flex w-full items-center gap-2 text-left font-medium">{t('Xem thay đổi mã nguồn', 'Review source changes')} ({proposed.changes.length})<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
+                <Disclosure.Content><div className="mt-2 max-h-64 space-y-2 overflow-auto">{proposed.changes.map(change => <Disclosure key={change.path} className="rounded border border-separator p-2">
+                  <Disclosure.Heading><Disclosure.Trigger className="flex w-full items-center gap-2 text-left break-all">{change.path} · {change.before === null ? t('Thêm', 'Added') : change.after === null ? t('Xóa', 'Removed') : t('Sửa', 'Modified')}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
+                  <Disclosure.Content>
                   {change.before !== null && <><p className="mt-2 font-semibold">{t('Trước', 'Before')}</p><pre className="whitespace-pre-wrap break-all rounded bg-danger-soft p-2 text-danger-soft-foreground">{change.before}</pre></>}
                   {change.after !== null && <><p className="mt-2 font-semibold">{t('Sau', 'After')}</p><pre className="whitespace-pre-wrap break-all rounded bg-success-soft p-2 text-success-soft-foreground">{change.after}</pre></>}
-                </details>)}</div>
-              </details>
+                  </Disclosure.Content>
+                </Disclosure>)}</div></Disclosure.Content>
+              </Disclosure>
               {hasPreview && <iframe className="block aspect-[16/10] w-full rounded border-0 bg-black" title={t('Xem trước bản AI đề xuất', 'AI candidate preview')} sandbox="allow-scripts allow-same-origin" referrerPolicy="no-referrer" src={previewUrl(preview.url)} />}
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="outline" isDisabled={!!pending} onPress={() => void perform('preview', async () => {
@@ -169,24 +182,28 @@ export function ProjectAssistant({ projectId, baseRevisionId, serverRevisionId, 
         saveRun(next); setSelectedRunId(next.id); setPrompt(''); setPreview(undefined); submission.current = undefined;
       });
     }}>
-      <label className="grid gap-1">{t('Kết nối dùng cho lượt này', 'Connection for this run')}
-        <select className={selectStyle} value={provider?.id ?? ''} disabled={!!pending || !availableProviders.length} onChange={event => {
-          const selected = availableProviders.find(value => value.id === event.target.value);
-          if (selected) setPinnedConnection(connectionVersion(selected));
-        }}>
-          {!provider && <option value="" disabled>{t('Chọn kết nối', 'Select a connection')}</option>}
-          {availableProviders.map(value => <option value={value.id} key={value.id}>{value.label}{value.isDefault ? ` · ${t('Mặc định', 'Default')}` : ''}</option>)}
-        </select></label>
+      <Select className="min-w-0" placeholder={t('Chọn kết nối', 'Select a connection')} value={provider?.id ?? null} isDisabled={!!pending || !availableProviders.length} onChange={key => {
+        const selected = availableProviders.find(value => value.id === key);
+        if (selected) setPinnedConnection(connectionVersion(selected));
+      }}>
+        <Label>{t('Kết nối dùng cho lượt này', 'Connection for this run')}</Label>
+        <Select.Trigger><Select.Value className="truncate" /><Select.Indicator /></Select.Trigger>
+        <Select.Popover><ListBox items={availableProviders}>{value => {
+          const label = `${value.label}${value.isDefault ? ` · ${t('Mặc định', 'Default')}` : ''}`;
+          return <ListBox.Item id={value.id} textValue={label}>{label}<ListBox.ItemIndicator /></ListBox.Item>;
+        }}</ListBox></Select.Popover>
+      </Select>
       {pinnedConnection && !provider && choices.data && <p role="status">{t('Kết nối đã thay đổi hoặc không còn khả dụng. Hãy chọn lại kết nối.', 'The connection changed or is no longer available. Select a connection again.')}</p>}
       {provider && <p className="break-all text-muted">{provider.model} · {provider.recipient} · v{provider.configVersion}</p>}
       <p className="text-muted">{t('Gửi yêu cầu và mã nguồn bản đã lưu đến địa chỉ trên. Có thể phát sinh phí. Chỉ tạo phiên bản mới khi bạn bấm Áp dụng.', 'This sends your prompt and saved source to the destination shown above. Charges may apply. A new revision is created only when you apply it.')}</p>
       <p className="text-muted">{t('Yêu cầu đã gửi được lưu trong lịch sử của bạn, không tự hết hạn.', 'Submitted prompts stay in your history without automatic expiry.')}</p>
       {(dirty || !currentBase) && <p role="status">{t('Cần lưu phiên bản mới nhất trước khi dùng trợ lý.', 'Save the current revision before using the assistant.')}</p>}
-      <TextArea aria-label={t('Yêu cầu cho trợ lý', 'Assistant request')} className="w-full resize-y rounded-lg text-xs" rows={3} value={prompt} onChange={event => {
-        const text = event.target.value;
+      <TextField aria-label={t('Yêu cầu cho trợ lý', 'Assistant request')} value={prompt} onChange={text => {
         if (text && provider && !pinnedConnection) setPinnedConnection(connectionVersion(provider));
         setPrompt(text);
-      }} maxLength={8192} disabled={!!pending || !provider} placeholder={t('Mô tả điều bạn muốn thay đổi…', 'Describe what you would like to change…')} />
+      }} maxLength={8192} isDisabled={!!pending || !provider}>
+        <TextArea className="w-full resize-y rounded-lg text-xs" rows={3} placeholder={t('Mô tả điều bạn muốn thay đổi…', 'Describe what you would like to change…')} />
+      </TextField>
       <Button size="sm" type="submit" isDisabled={!canSend} isPending={pending === 'send'}>{t('Gửi yêu cầu', 'Send request')}</Button>
     </form>
   </aside>;

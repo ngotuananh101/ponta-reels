@@ -1,6 +1,7 @@
 import { Alert } from '@heroui/react/alert';
 import { Button } from '@heroui/react/button';
 import { Chip } from '@heroui/react/chip';
+import { Disclosure } from '@heroui/react/disclosure';
 import { Input } from '@heroui/react/input';
 import { Label } from '@heroui/react/label';
 
@@ -252,9 +253,9 @@ export function Editor({ id, canLeave }: { id: string; canLeave: () => boolean }
             <div className="min-h-0 min-w-0 lg:overflow-y-auto">
               <div className="p-2"><SourceTree name={projectName} files={sourcePaths} readOnlyFiles={[...fixedPaths, ...attachedPaths]} active={file} open={openFile} /></div>
               <p className="px-4 pb-4 text-xs text-muted">{t('Cấu trúc nguồn HyperFrames', 'HyperFrames source structure')}</p>
-              <details className="border-t border-separator">
-                <summary className="cursor-pointer px-4 py-2 text-xs font-semibold">{t('Tài nguyên đính kèm', 'Attached assets')}</summary>
-                <div className="grid min-w-0 grid-cols-1 gap-2 px-3 pb-3">
+              <Disclosure className="border-t border-separator">
+                <Disclosure.Heading><Disclosure.Trigger className="flex w-full items-center gap-2 px-4 py-2 text-left text-xs font-semibold">{t('Tài nguyên đính kèm', 'Attached assets')}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
+                <Disclosure.Content><div className="grid min-w-0 grid-cols-1 gap-2 px-3 pb-3">
                   <Problem error={assets.error} />
                   {assets.isPending && <Loading>{t('Đang tải tài nguyên…', 'Loading assets…')}</Loading>}
                   {Object.keys(draft.assets).length === 0 && <p className="text-xs text-muted">{t('Chưa có tài nguyên đính kèm.', 'No attached assets.')}</p>}
@@ -270,11 +271,11 @@ export function Editor({ id, canLeave }: { id: string; canLeave: () => boolean }
                     <TextField isRequired isDisabled={!canChange} value={assetPath} onChange={setAssetPath}><Label>{t('Đường dẫn trong bundle', 'Bundle path')}</Label><Input className="w-full" placeholder="assets/logo.png" /></TextField>
                     <Button size="sm" variant="secondary" type="submit" isDisabled={!canChange || !selectedAsset || !assetPath.trim()}>{t('Đính kèm', 'Attach')}</Button>
                   </form>
-                </div>
-              </details>
-              <details className="border-t border-separator">
-                <summary className="cursor-pointer px-4 py-2 text-xs font-semibold">{t('Lịch sử', 'History')}</summary>
-                <div className="grid min-w-0 gap-2 px-3 pb-3">
+                </div></Disclosure.Content>
+              </Disclosure>
+              <Disclosure className="border-t border-separator">
+                <Disclosure.Heading><Disclosure.Trigger className="flex w-full items-center gap-2 px-4 py-2 text-left text-xs font-semibold">{t('Lịch sử', 'History')}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
+                <Disclosure.Content><div className="grid min-w-0 gap-2 px-3 pb-3">
                   <Problem error={history.error} />
                   {history.isPending && <Loading>{t('Đang tải lịch sử…', 'Loading history…')}</Loading>}
                   <ul className="divide-y divide-separator">{history.data?.map(item => <li className="grid gap-2 py-2" key={item.id}>
@@ -283,12 +284,12 @@ export function Editor({ id, canLeave }: { id: string; canLeave: () => boolean }
                     <time className="text-xs text-muted" dateTime={new Date(item.createdAt).toISOString()}>{new Date(item.createdAt).toLocaleString(locale === 'vi' ? 'vi-VN' : 'en-GB')}</time>
                     {item.id !== rid && <Button size="sm" variant="ghost" className="h-auto min-h-8 justify-start px-1 text-left whitespace-normal" isDisabled={!canChange || draft.dirty} onPress={() => void restore(item.id)}>{t('Khôi phục thành bản mới', 'Restore as new revision')}</Button>}
                   </li>)}</ul>
-                </div>
-              </details>
-              <details className="border-t border-separator">
-                <summary className="cursor-pointer px-4 py-2 text-xs font-semibold">{t('Thiết lập xuất MP4', 'MP4 export settings')}</summary>
-                <div className="p-3">{renderSettings}</div>
-              </details>
+                </div></Disclosure.Content>
+              </Disclosure>
+              <Disclosure className="border-t border-separator">
+                <Disclosure.Heading><Disclosure.Trigger className="flex w-full items-center gap-2 px-4 py-2 text-left text-xs font-semibold">{t('Thiết lập xuất MP4', 'MP4 export settings')}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
+                <Disclosure.Content><div className="p-3">{renderSettings}</div></Disclosure.Content>
+              </Disclosure>
             </div>
           </div>
         </aside>}

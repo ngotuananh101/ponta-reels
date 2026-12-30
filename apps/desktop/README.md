@@ -35,7 +35,11 @@ Run the following after preparing assets and runtimes.
 
 ~~~sh
 corepack pnpm test:desktop
+corepack pnpm --filter @ponta/desktop-ui typecheck
+corepack pnpm --filter @ponta/desktop-ui test:controls
 PONTA_REAL_SIDECAR=1 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test real_sidecar --test render_flow -- --nocapture
 ~~~
+
+The UI control smoke test uses the prepared Chrome Headless Shell and mocked desktop commands. It checks provider form values and errors, credential clearing, file uploads, the CPU rendering checkbox, assistant selections, disclosures and file-tab keyboard navigation without accessing local user data or contacting an AI provider. Set `STUDIO_TEST_BROWSER` to an alternative Chromium executable when needed.
 
 The Linux integration tests use a scripted gateway and synthetic credentials. Windows build/tests not executed in this environment. Verify reserved filenames, process tree cleanup, WebView2 preview protocol and ranges, NSIS installation and both GPU and software rendering on a Windows runner.
