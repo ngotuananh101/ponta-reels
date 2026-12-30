@@ -5,6 +5,7 @@ export default tseslint.config(
     ignores: [
       '**/dist/**',
       '**/node_modules/**',
+      '.claude/**',
       '.remember/**',
       '.superpowers/**',
       'apps/desktop/src-tauri/target/**',
