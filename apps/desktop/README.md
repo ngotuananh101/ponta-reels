@@ -1,5 +1,7 @@
 # Ponta Studio desktop
 
+See [STATUS.md](STATUS.md) for delivered tasks, current verification and remaining platform checks.
+
 Build on the target system. Use x64 Node 24.22.3, Corepack with the repository's pnpm 12.18.0, stable Rust and Tauri CLI 2.13.1. Install Tauri's platform prerequisites including WebKitGTK 4.1 on Linux or MSVC and WebView2 on Windows. Runtime preparation uses curl and tar, plus unzip and xz on Linux.
 
 Run from the repository root on Linux x64.
