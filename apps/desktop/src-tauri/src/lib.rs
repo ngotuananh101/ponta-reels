@@ -7,6 +7,7 @@ pub mod contracts;
 pub mod db;
 pub mod error;
 pub mod events;
+mod platform;
 pub mod preview;
 pub mod process;
 pub mod projects;
@@ -20,7 +21,10 @@ pub fn crate_ready() -> bool {
     true
 }
 
-pub use commands::run;
+pub fn run() {
+    platform::configure_webkit();
+    commands::run();
+}
 
 #[cfg(test)]
 mod tests {
