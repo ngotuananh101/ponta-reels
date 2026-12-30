@@ -62,6 +62,8 @@ impl AiService {
             .open_run(snapshot, deadline, signal.clone())
             .map_err(|_| error("ATTEMPT_LOST"))?;
         handle.set_reauthorize(Arc::new(move || providers.edit_snapshot(&choice).ok()));
+        tracing::info!(target: "ponta_studio::ai::diagnostics",
+            run_id = %run.id, attempt_id = handle.diagnostic_id(), "ai_agent_started");
         let task = AgentTask::Edit {
             model: run.provider.model.clone(),
             deadline_ms: deadline,
@@ -69,6 +71,8 @@ impl AiService {
             sources: sources.clone(),
         };
         let result = (self.agent)(task, handle.capability.clone(), signal.clone()).await;
+        tracing::info!(target: "ponta_studio::ai::diagnostics",
+            run_id = %run.id, attempt_id = handle.diagnostic_id(), "ai_agent_returned");
         handle.close();
         let failed = |code: &str| error(&classify(code, handle.edit_failure(), handle.completed()));
         let (delta, usage) = match result {
@@ -88,6 +92,8 @@ impl AiService {
             get(c, &run.id)
         })?;
         self.emit(&validating);
+        tracing::info!(target: "ponta_studio::ai::diagnostics",
+            run_id = %run.id, "ai_validation_started");
         let tmp = tempfile::tempdir_in(&self.launch.cache_dir).map_err(|_| invalid())?;
         let dir = tmp.path().join("input");
         proposal.stage(&self.store, &dir)?;

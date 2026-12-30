@@ -46,6 +46,14 @@ Both the software-only setting and the GPU-default render path succeeded. Hardwa
 
 Build warnings remain for ignored HeroUI `use client` directives and the large Monaco chunk. They do not fail the production UI build.
 
+## AI timeout investigation on December 30, 2026
+
+One recorded user edit ended after 120,001 ms with `TIMEOUT`. The older running app had no request timing logs, so its final waiting boundary cannot be recovered. The shared edit deadline is 120 seconds, including agent startup, every model/tool turn and candidate validation.
+
+Added content-free diagnostic logs correlated by run and independent attempt identifiers. Controlled tests cover pending HTTP headers, pending SSE data, a stalled stream after one event, complete responses, HTTP 401 and an agent timeout before any HTTP request. The full Rust suite, strict Clippy, the 114-test TypeScript suite and the real SDK integration against a scripted gateway passed.
+
+With the user's approval, a small CSS-comment edit ran through their configured live gateway on a separate diagnostic project. It succeeded in 16,146 ms with three completed HTTP 200 requests and successful candidate validation. The candidate was not applied. This establishes that the current SDK/relay/gateway path can complete a small edit. It does not establish why the earlier edit exceeded its deadline. The timeout setting is unchanged. The local release executable was rebuilt with diagnostics. Installer bundles still reflect the earlier verification snapshot.
+
 ## Remaining platform verification
 
 - [ ] Windows build and Rust tests on an actual Windows runner.
@@ -53,7 +61,6 @@ Build warnings remain for ignored HeroUI `use client` directives and the large M
 - [ ] WebView2 preview, sandbox and media range behavior.
 - [ ] NSIS installation and launch with all packaged runtimes.
 - [ ] Windows GPU rendering and software fallback.
-- [ ] Optional live-provider streaming and tool round trip using an explicitly selected connection. The automated provider checks use synthetic credentials and a local fixture.
 
 Windows build/tests not executed in this environment. No Windows runner was available in this Linux session.
 

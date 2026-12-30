@@ -49,3 +49,13 @@ PONTA_REAL_SIDECAR=1 cargo test --manifest-path apps/desktop/src-tauri/Cargo.tom
 The UI control smoke test uses the prepared Chrome Headless Shell and mocked desktop commands. It checks provider form values and errors, credential clearing, file uploads, the CPU rendering checkbox, assistant selections, disclosures and file-tab keyboard navigation without accessing local user data or contacting an AI provider. Set `STUDIO_TEST_BROWSER` to an alternative Chromium executable when needed.
 
 The Linux integration tests use a scripted gateway and synthetic credentials. Windows build/tests not executed in this environment. Verify reserved filenames, process tree cleanup, WebView2 preview protocol and ranges, NSIS installation and both GPU and software rendering on a Windows runner.
+
+## AI timeout diagnostics
+
+An edit has a shared 120-second deadline covering agent startup, all model/tool turns and candidate validation. Provider verification has a separate 25-second deadline. A successful verification establishes tool compatibility for that short check. Editing can take longer.
+
+The app writes timing metadata to `ponta-studio.log` in Tauri's application log directory. On Linux the default path is `~/.local/share/studio.ponta.desktop/logs/ponta-studio.log`. New diagnostics require restarting an older running executable.
+
+Follow `run_id` from `ai_run_started` to `ai_agent_started`, then use its independent `attempt_id` to correlate provider requests. Each request records DNS progress, dispatch, HTTP status, the first forwarded SSE event, received byte count and completion/drop timing. `provider_request_finished` retains the last stage when a deadline drops an unfinished request. `provider_attempt_finished` records started/completed request counts, including zero requests. `ai_run_finished` retains the final error and the phase that was active before completion.
+
+No provider address, model name, API key, relay capability, prompt, source text or raw SDK output is recorded. A dispatch without response headers narrows the wait to connection establishment or upstream processing. Headers without forwarded SSE events narrow it to response streaming and local event filtering. Completed responses with no agent return narrow it to later SDK/tool work. These observations alone cannot identify an upstream service's internal cause. The first SSE event may be a keepalive.

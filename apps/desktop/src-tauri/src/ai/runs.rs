@@ -112,6 +112,8 @@ impl AiService {
         let Some((run, project)) = claimed else {
             return Ok(());
         };
+        tracing::info!(target: "ponta_studio::ai::diagnostics",
+            run_id = %run.id, timeout_ms = AI_RUN_TIMEOUT_MS, "ai_run_started");
         self.emit(&run);
         let result = tokio::select! {
         biased;
@@ -146,6 +148,11 @@ impl AiService {
             } else {
                 result
             };
+            tracing::info!(target: "ponta_studio::ai::diagnostics",
+                run_id = %run.id, stage = ?current.phase,
+                elapsed_ms = now.saturating_sub(deadline.saturating_sub(AI_RUN_TIMEOUT_MS)),
+                code = result.as_ref().err().map(|e| e.code.as_str()).unwrap_or("OK"),
+                "ai_run_finished");
             match result {
                 Ok((proposal, usage)) => {
                     let cid = new_id();

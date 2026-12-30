@@ -20,6 +20,7 @@ use std::{
 };
 use tokio::time::{sleep_until, Instant};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 const EDIT_TOOLS: &[&str] = &[
     "mcp__studio__list_sources",
@@ -50,6 +51,8 @@ pub type Reauthorize = Arc<dyn Fn() -> Option<ProbeSnapshot> + Send + Sync>;
 type Attempts = Arc<Mutex<HashMap<String, Arc<Attempt>>>>;
 
 struct State {
+    diagnostics_finished: bool,
+    started: u32,
     remaining: u8,
     in_flight: bool,
     completed: u32,
@@ -59,6 +62,8 @@ struct State {
 }
 
 struct Attempt {
+    diagnostic_id: String,
+    started_at: Instant,
     model: String,
     probe: bool,
     deadline: i64,
@@ -115,6 +120,9 @@ pub struct AttemptHandle {
     attempts: Attempts,
 }
 impl AttemptHandle {
+    pub(crate) fn diagnostic_id(&self) -> &str {
+        &self.attempt.diagnostic_id
+    }
     /// Install before giving the capability to the launcher. None denies this request.
     pub fn set_reauthorize(&self, check: Reauthorize) {
         self.attempt.state.lock().unwrap().reauthorize = check;
@@ -122,6 +130,15 @@ impl AttemptHandle {
     pub fn close(&self) {
         self.attempt.signal.cancel();
         self.attempts.lock().unwrap().remove(&self.capability);
+        let mut state = self.attempt.state.lock().unwrap();
+        if !state.diagnostics_finished {
+            state.diagnostics_finished = true;
+            tracing::info!(target: "ponta_studio::ai::diagnostics",
+                attempt_id = %self.attempt.diagnostic_id,
+                elapsed_ms = self.attempt.started_at.elapsed().as_millis() as u64,
+                started = state.started, completed = state.completed,
+                in_flight = state.in_flight, "provider_attempt_finished");
+        }
     }
     pub fn completed(&self) -> u32 {
         self.attempt.state.lock().unwrap().completed
@@ -153,9 +170,18 @@ struct Call {
     attempt: Arc<Attempt>,
     caller: CancellationToken,
     signal: CancellationToken,
+    request: u32,
+    started_at: Instant,
+    stage: &'static str,
+    bytes_received: u64,
 }
 impl Drop for Call {
     fn drop(&mut self) {
+        tracing::info!(target: "ponta_studio::ai::diagnostics",
+            attempt_id = %self.attempt.diagnostic_id, request = self.request,
+            stage = self.stage, bytes_received = self.bytes_received,
+            elapsed_ms = self.started_at.elapsed().as_millis() as u64,
+            "provider_request_finished");
         self.signal.cancel();
         self.attempt.state.lock().unwrap().in_flight = false;
     }
@@ -164,11 +190,12 @@ impl Call {
     fn cancelled(&self) -> bool {
         self.caller.is_cancelled() || self.attempt.expired()
     }
-    fn track(self, response: Response) -> Response {
+    fn track(mut self, response: Response) -> Response {
+        self.stage = "streaming";
         let (parts, body) = response.into_parts();
         let stream = stream::try_unfold(
             (self, body.into_data_stream()),
-            |(call, mut body)| async move {
+            |(mut call, mut body)| async move {
                 let item = tokio::select! {
                     biased;
                     _ = call.caller.cancelled() => return Err(EgressError::Unreachable),
@@ -180,11 +207,22 @@ impl Call {
                 }
                 match item {
                     None => {
+                        call.stage = "completed";
                         call.attempt.state.lock().unwrap().completed += 1;
                         Ok(None)
                     }
-                    Some(Ok(chunk)) => Ok(Some((chunk, (call, body)))),
+                    Some(Ok(chunk)) => {
+                        if call.bytes_received == 0 && !chunk.is_empty() {
+                            tracing::info!(target: "ponta_studio::ai::diagnostics",
+                                attempt_id = %call.attempt.diagnostic_id, request = call.request,
+                                elapsed_ms = call.started_at.elapsed().as_millis() as u64,
+                                "provider_first_event");
+                        }
+                        call.bytes_received += chunk.len() as u64;
+                        Ok(Some((chunk, (call, body))))
+                    }
                     Some(Err(_)) => {
+                        call.stage = "failed";
                         if !call.attempt.probe {
                             call.attempt
                                 .state
@@ -251,11 +289,15 @@ impl ProviderProxy {
             .map_err(|_| AttemptDenied)?;
         let capability = URL_SAFE_NO_PAD.encode(bytes);
         let attempt = Arc::new(Attempt {
+            diagnostic_id: crate::db::new_id(),
+            started_at: Instant::now(),
             model: conn.model.clone(),
             probe,
             deadline,
             signal: signal.clone(),
             state: Mutex::new(State {
+                diagnostics_finished: false,
+                started: 0,
                 remaining: if probe { 4 } else { 12 },
                 in_flight: false,
                 completed: 0,
@@ -305,7 +347,7 @@ impl ProviderProxy {
             .get(capability)
             .cloned()
             .ok_or(ProxyRelayError::AttemptDenied)?;
-        let check = {
+        let (check, request) = {
             let mut state = attempt.state.lock().unwrap();
             if attempt.expired() || caller.is_cancelled() || state.in_flight || state.remaining == 0
             {
@@ -315,12 +357,17 @@ impl ProviderProxy {
             }
             state.remaining -= 1;
             state.in_flight = true;
-            state.reauthorize.clone()
+            state.started += 1;
+            (state.reauthorize.clone(), state.started)
         };
-        let call = Call {
+        let mut call = Call {
             attempt: attempt.clone(),
             caller,
             signal: attempt.signal.child_token(),
+            request,
+            started_at: Instant::now(),
+            stage: "waiting_for_upstream",
+            bytes_received: 0,
         };
         let Some(conn) = check().filter(|c| c.model == attempt.model && !call.cancelled()) else {
             attempt.reject();
@@ -347,6 +394,8 @@ impl ProviderProxy {
                 on_probe_response: None,
             }
         };
+        let span = tracing::info_span!(target: "ponta_studio::ai::diagnostics",
+            "provider_request", attempt_id = %attempt.diagnostic_id, request);
         let result = relay_for_call(
             &incoming.body,
             &incoming.headers,
@@ -356,6 +405,7 @@ impl ProviderProxy {
             call.signal.clone(),
             &call.caller,
         )
+        .instrument(span)
         .await;
         if call.cancelled() {
             return Err(ProxyRelayError::AttemptDenied);
@@ -363,6 +413,7 @@ impl ProviderProxy {
         match result {
             Ok(response) => Ok(call.track(response)),
             Err(error) => {
+                call.stage = "failed";
                 attempt.record_error(error, upstream.into_inner().unwrap());
                 Err(error.into())
             }

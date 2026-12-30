@@ -566,11 +566,17 @@ pub(super) async fn relay_for_call(
         let port = url.port().unwrap_or(443);
         let address = match host.parse() {
             Ok(ip) => ip,
-            Err(_) => checked_answers(dial.resolve(host, port).await)?[0],
+            Err(_) => {
+                tracing::info!(target: "ponta_studio::ai::diagnostics", "provider_resolving");
+                let address = checked_answers(dial.resolve(host, port).await)?[0];
+                tracing::info!(target: "ponta_studio::ai::diagnostics", "provider_resolved");
+                address
+            }
         };
         if cancelled() {
             return Err(Unreachable);
         }
+        tracing::info!(target: "ponta_studio::ai::diagnostics", "provider_dispatch");
         let upstream = dial
             .dial(
                 DialRequest {
@@ -585,6 +591,7 @@ pub(super) async fn relay_for_call(
             )
             .await?;
         let status = upstream.status;
+        tracing::info!(target: "ponta_studio::ai::diagnostics", status, "provider_headers");
         let media = upstream
             .content_type
             .split(';')

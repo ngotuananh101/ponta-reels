@@ -426,7 +426,7 @@ pub fn run() {
                 .create(true)
                 .open(logs.join("ponta-studio.log"))?;
             let _ = tracing_subscriber::fmt()
-                .with_env_filter("ponta_studio=warn")
+                .with_env_filter("ponta_studio=warn,ponta_studio::ai::diagnostics=info")
                 .with_ansi(false)
                 .with_writer(std::sync::Mutex::new(file))
                 .try_init();
