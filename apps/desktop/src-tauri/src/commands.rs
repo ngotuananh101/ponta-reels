@@ -130,6 +130,17 @@ impl AppState {
 }
 type App<'a> = State<'a, AppState>;
 #[tauri::command]
+async fn get_machine_info(app: AppHandle) -> AppResult<crate::machine::MachineInfo> {
+    let unavailable = || AppError::new("SYSTEM_INFO_UNAVAILABLE", "Cannot read machine information");
+    let data_dir = app.path().app_data_dir().map_err(|_| unavailable())?;
+    let info = tauri::async_runtime::spawn_blocking(move || {
+        crate::machine::MachineInfo::read(&data_dir)
+    })
+    .await
+    .map_err(|_| unavailable())?;
+    Ok(info.with_gpus().await)
+}
+#[tauri::command]
 fn get_settings(s: App<'_>) -> AppResult<Value> {
     s.settings()
 }
@@ -476,6 +487,7 @@ pub fn run() {
         )
         .invoke_handler(tauri::generate_handler![
             get_settings,
+            get_machine_info,
             set_software_rendering_only,
             list_projects,
             get_project,

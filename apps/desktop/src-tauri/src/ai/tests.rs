@@ -6,7 +6,7 @@ use crate::{
     providers::*,
 };
 use serde_json::json;
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 struct Events(Mutex<Vec<Value>>);
 impl EventSink for Events {
     fn emit(&self, event: &str, v: Value) {
@@ -92,6 +92,30 @@ fn edit() -> AgentResult {
         delta: Some([("styles.css".into(), Some("/* test style */".into()))].into()),
         usage: None,
     }
+}
+#[tokio::test]
+async fn long_edit_stays_running_until_cancelled() {
+    let f = fixture(Arc::new(|_, _, _| Box::pin(std::future::pending())));
+    let run = f.start("long-edit");
+    f.until(&run.id, AiRunState::Running).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    assert_eq!(f.s.get_ai_run(&run.id).unwrap().state, AiRunState::Running);
+    let deadline: Option<i64> =
+        f.s.db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT deadline_at FROM ai_runs WHERE id=?",
+                    [&run.id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(deadline, None);
+    f.s.cancel_ai_run(&run.id).unwrap();
+    f.until(&run.id, AiRunState::Cancelled).await;
 }
 #[tokio::test]
 async fn cancellation_idempotency_busy_and_history() {

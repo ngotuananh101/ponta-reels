@@ -193,6 +193,19 @@ describe('local relay shim', () => {
     expect(writes).toEqual(['{"ok":false,"code":"AGENT_FAILED"}']);
   });
 
+  it('accepts edits without a deadline and requires one for probes', async () => {
+    const writes: string[] = [];
+    for (const task of [{ kind: 'edit', model: 'm', prompt: 'Edit', sources: {} }, { kind: 'probe', model: 'm' }]) {
+      await runEntrypoint({
+        input: Buffer.from(JSON.stringify(task)),
+        env: { PONTA_RELAY_URL: 'http://127.0.0.1:1/private/ai/messages', PONTA_RELAY_CAPABILITY: CAPABILITY },
+        write: chunk => writes.push(chunk),
+        run: async () => ({ ok: true, usage: null }),
+      });
+    }
+    expect(writes.map(line => JSON.parse(line))).toEqual([{ ok: true, usage: null }, { ok: false, code: 'AGENT_FAILED' }]);
+  });
+
   it('passes the validated task and a distinct loopback shim origin to runAgent and writes its result once', async () => {
     const relay = await listen((_req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(); });
     const writes: string[] = [];

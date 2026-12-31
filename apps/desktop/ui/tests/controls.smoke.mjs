@@ -36,6 +36,13 @@ const history = [
 ];
 let softwareRenderingOnly = false;
 let keyStoreError = null;
+let machineInfoError = false;
+const machineInfo = {
+  operatingSystem: 'Ubuntu 26.10', architecture: 'x86_64', cpuModel: 'Intel Core i7-13700',
+  physicalCores: 16, logicalCores: 24, memoryTotalBytes: 32 * 1024 ** 3, memoryAvailableBytes: 12 * 1024 ** 3,
+  gpus: ['Intel UHD Graphics 770', 'NVIDIA GeForce RTX 4070'],
+  storage: { name: '/dev/nvme0n1p4', totalBytes: 512 * 1024 ** 3, availableBytes: 128 * 1024 ** 3 },
+};
 let releaseSave;
 let releaseRun;
 let saves = 0;
@@ -45,6 +52,7 @@ await page.exposeFunction('desktopTestInvoke', async (command, args) => {
     case 'list_providers': return [gateway];
     case 'list_provider_choices': return keyStoreError ? { testError: { code: keyStoreError, message: 'Secret key storage unavailable' } } : [gateway, other];
     case 'get_settings': return { softwareRenderingOnly, keyFileFallback: false, keyStoreError };
+    case 'get_machine_info': return machineInfoError ? { testError: { code: 'SYSTEM_INFO_UNAVAILABLE', message: 'Unavailable' } } : machineInfo;
     case 'create_provider':
       if (++saves === 1) {
         await new Promise(resolve => { releaseSave = resolve; });
@@ -126,6 +134,34 @@ try {
   assert.equal(await button('Tải lên').isDisabled(), true);
   await page.goto(`${origin}controls-test#/renders`);
   const checkbox = page.getByRole('checkbox', { name: 'Chỉ render bằng CPU' });
+  const machineCard = page.getByRole('complementary', { name: 'Thông tin máy' });
+  await machineCard.getByText('Intel Core i7-13700', { exact: true }).waitFor();
+  for (const text of ['Ubuntu 26.10', 'x86_64', '16 nhân · 24 luồng', ...machineInfo.gpus, '32 GiB', 'Khả dụng 12 GiB', '128 GiB trống / 512 GiB']) {
+    assert.equal(await machineCard.getByText(text, { exact: true }).isVisible(), true);
+  }
+  assert.ok((await machineCard.boundingBox()).x > (await checkbox.boundingBox()).x);
+  machineInfo.memoryAvailableBytes = 8 * 1024 ** 3;
+  await button('Làm mới thông tin máy').click();
+  await machineCard.getByText('Khả dụng 8 GiB', { exact: true }).waitFor();
+  machineInfoError = true;
+  await button('Làm mới thông tin máy').click();
+  await machineCard.getByRole('alert').waitFor();
+  assert.equal(await checkbox.isEnabled(), true);
+  machineInfoError = false;
+  machineInfo.gpus = [];
+  machineInfo.storage = null;
+  await button('Làm mới thông tin máy').click();
+  await eventually(async () => await machineCard.getByRole('alert').count() === 0);
+  assert.equal(await machineCard.getByText('Chưa xác định', { exact: true }).count(), 2);
+  await page.setViewportSize({ width: 800, height: 900 });
+  assert.ok((await machineCard.boundingBox()).y > (await checkbox.boundingBox()).y);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await button('EN').click();
+  await page.getByRole('heading', { name: 'Machine details', exact: true }).waitFor();
+  await page.getByText('Available 8 GiB', { exact: true }).waitFor();
+  await button('VI').click();
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  console.log('PASS machine details, refresh, unavailable hardware, error recovery, responsive layout and both languages');
   await page.getByText('Chỉ render bằng CPU', { exact: true }).click();
   await eventually(() => softwareRenderingOnly);
   await eventually(async () => (await checkbox.isChecked()) && !(await checkbox.isDisabled()));

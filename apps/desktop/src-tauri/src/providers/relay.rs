@@ -360,9 +360,7 @@ mod tests {
         let proxy = Arc::new(ProviderProxy::new(Arc::new(Fake::default())));
         let shutdown = CancellationToken::new();
         let deadline = crate::db::now_ms() + 20000;
-        let run = proxy
-            .open_run(snapshot(), deadline, shutdown.clone())
-            .unwrap();
+        let run = proxy.open_run(snapshot(), shutdown.clone()).unwrap();
         let probe = proxy
             .open_probe(snapshot(), deadline, shutdown.clone())
             .unwrap();

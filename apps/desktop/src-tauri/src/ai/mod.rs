@@ -6,7 +6,6 @@ mod tests;
 use crate::{
     contracts::{
         self, AgentResult, AgentTask, AiRunState, AiRunView, AiUsage, Manifest, SourceChange,
-        AI_RUN_TIMEOUT_MS,
     },
     db::{new_id, now_ms, Db},
     events::EventSink,
@@ -29,7 +28,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 

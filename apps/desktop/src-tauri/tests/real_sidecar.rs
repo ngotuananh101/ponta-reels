@@ -130,6 +130,16 @@ async fn bundled_sdk_probes_then_proposes_and_applies_an_edit() {
     if std::env::var("PONTA_REAL_SIDECAR").as_deref() != Ok("1") {
         return;
     }
+    exercise_edit(Duration::ZERO).await;
+}
+
+#[tokio::test]
+#[ignore = "requires bundled desktop resources and over two minutes of wall time"]
+async fn bundled_sdk_completes_edit_after_two_minutes_without_headers() {
+    exercise_edit(Duration::from_secs(125)).await;
+}
+
+async fn exercise_edit(edit_delay: Duration) {
     let tmp = tempfile::tempdir().unwrap();
     let root = resource_root();
     let (db, store) = common::open(tmp.path());
@@ -160,10 +170,14 @@ async fn bundled_sdk_probes_then_proposes_and_applies_an_edit() {
                 }
                 assert_eq!(headers["x-api-key"], "fixture-key");
                 assert!(!headers.contains_key("authorization"));
+                let turn = count.fetch_add(1, Ordering::SeqCst);
+                if turn == 2 {
+                    tokio::time::sleep(edit_delay).await;
+                }
                 (
                     http::StatusCode::OK,
                     [("content-type", "text/event-stream")],
-                    script(count.fetch_add(1, Ordering::SeqCst), body, &replacement),
+                    script(turn, body, &replacement),
                 )
             },
         ),
@@ -216,7 +230,7 @@ async fn bundled_sdk_probes_then_proposes_and_applies_an_edit() {
         "baseRevisionId": before.id, "prompt": prompt
     });
     let run = ai.start_ai_run(&p.id, &edit, "edit").unwrap();
-    let done = tokio::time::timeout(Duration::from_secs(90), async {
+    let done = tokio::time::timeout(edit_delay + Duration::from_secs(90), async {
         loop {
             let j = ai.get_ai_run(&run.id).unwrap();
             if j.phase == AiPhase::Done {

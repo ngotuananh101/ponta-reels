@@ -8,7 +8,6 @@ use uuid::{Uuid, Variant};
 
 pub const AI_WIRE_BYTES: usize = 8 * 1024 * 1024;
 pub const PROBE_TIMEOUT_MS: i64 = 25_000;
-pub const AI_RUN_TIMEOUT_MS: i64 = 120_000;
 const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
 
 fn valid_id(s: &str) -> bool {
@@ -179,8 +178,6 @@ pub enum AgentTask {
     Edit {
         #[serde(deserialize_with = "model")]
         model: String,
-        #[serde(deserialize_with = "deadline")]
-        deadline_ms: i64,
         #[serde(deserialize_with = "prompt")]
         prompt: String,
         #[serde(deserialize_with = "sources")]
@@ -414,14 +411,14 @@ mod tests {
     }
     #[test]
     fn tasks_are_strict() {
-        let mut v = json!({"kind":"edit","model":"m","prompt":" raw ","deadlineMs":1,"sources":{"file":"text"}});
+        let mut v = json!({"kind":"edit","model":"m","prompt":" raw ","sources":{"file":"text"}});
         let task: AgentTask = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(serde_json::to_value(task).unwrap(), v);
         for (key, bad) in [
             ("model", json!("\tm")),
             ("prompt", json!(" ")),
             ("sources", json!({"":"x"})),
-            ("deadlineMs", json!(0)),
+            ("deadlineMs", json!(1)),
             ("unknown", json!(1)),
         ] {
             let mut input = v.clone();

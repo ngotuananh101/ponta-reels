@@ -225,9 +225,8 @@ async fn check(
     if software {
         cmd.arg("--no-browser-gpu");
     }
-    let bytes = tokio::time::timeout(Duration::from_secs(45), execute(&mut cmd, true, &|_| {}))
+    let bytes = execute(&mut cmd, true, &|_| {})
         .await
-        .map_err(|_| "TIMEOUT")?
         .map_err(|_| INVALID)?;
     let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     if v["ok"] == true && v["browserSkipped"] == false {

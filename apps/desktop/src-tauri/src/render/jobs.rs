@@ -254,7 +254,9 @@ impl RenderService {
         let paths = manifest.files.iter().map(|f| f.path.clone()).collect();
         let composition = inspect_composition(&source, "index.html", &paths, Limits::default())
             .map_err(|_| INVALID)?;
-        check(launch, &dir, tmp, soft).await?;
+        tokio::time::timeout(Duration::from_secs(45), check(launch, &dir, tmp, soft))
+            .await
+            .map_err(|_| "TIMEOUT")??;
         self.phase(id, "rendering")?;
         let mut cmd = launch.command(&dir, tmp, soft)?;
         cmd.args(hyperframes_render_args(&out, &params, soft));

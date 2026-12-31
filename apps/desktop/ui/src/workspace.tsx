@@ -15,6 +15,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api, onEvent } from './bridge';
 import type { Asset, Job, Project } from './state';
 import { Loading, PageIntro, Problem, useText } from './ui';
+import { MachineInfoCard } from './machine-info';
 
 function ProjectCards({ projects }: { projects: Project[] }) {
   const t = useText();
@@ -296,8 +297,13 @@ export function Renders() {
     <PageIntro label={t('Trên máy này', 'On this device')} title={t('Lệnh render', 'Render jobs')}>
       {t('Theo dõi tiến độ và tải các video đã hoàn thành.', 'Track progress and download completed videos.')}
     </PageIntro>
-    <SoftwareRendering />
-    <Jobs />
+    <div className="grid min-w-0 items-start gap-6 xl:grid-cols-[minmax(0,1fr)_20rem]">
+      <div className="grid min-w-0 gap-5">
+        <SoftwareRendering />
+        <Jobs />
+      </div>
+      <MachineInfoCard />
+    </div>
   </main>;
 }
 

@@ -14,12 +14,15 @@ const failed = { ok: false, code: 'AGENT_FAILED' } as const;
 export async function runAgent(task: AgentTask, baseUrl: string, signal: AbortSignal): Promise<AgentResult> {
   const url = new URL(baseUrl);
   if (url.origin !== baseUrl || url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port) return failed;
-  const remaining = task.deadlineMs - Date.now();
-  if (!Number.isSafeInteger(remaining) || remaining <= 0) return { ok: false, code: 'TIMEOUT' };
-  const deadline = AbortSignal.timeout(Math.min(120_000, remaining));
+  let deadline: AbortSignal | undefined;
+  if (task.kind === 'probe') {
+    const remaining = task.deadlineMs - Date.now();
+    if (!Number.isSafeInteger(remaining) || remaining <= 0) return { ok: false, code: 'TIMEOUT' };
+    deadline = AbortSignal.timeout(Math.min(25_000, remaining));
+  }
   const active = new AbortController();
   const abort = () => active.abort();
-  const stop = AbortSignal.any([signal, deadline]);
+  const stop = deadline ? AbortSignal.any([signal, deadline]) : signal;
   if (stop.aborted) abort();
   stop.addEventListener('abort', abort, { once: true });
   let directory: string | undefined;
@@ -64,7 +67,7 @@ export async function runAgent(task: AgentTask, baseUrl: string, signal: AbortSi
     }
     return failed;
   } catch {
-    return deadline.aborted ? { ok: false, code: 'TIMEOUT' } : failed;
+    return deadline?.aborted ? { ok: false, code: 'TIMEOUT' } : failed;
   } finally {
     stop.removeEventListener('abort', abort);
     session?.close();

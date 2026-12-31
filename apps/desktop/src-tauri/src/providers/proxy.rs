@@ -5,7 +5,7 @@ use super::{
     ProbeOutcome, ProbeRunner, ProbeSnapshot, PROBE_DEADLINE,
 };
 use crate::{
-    contracts::{AgentResult, AgentTask, ProbeResponse, AI_RUN_TIMEOUT_MS, PROBE_TIMEOUT_MS},
+    contracts::{AgentResult, AgentTask, ProbeResponse, PROBE_TIMEOUT_MS},
     db::now_ms,
     error::AppError,
 };
@@ -65,18 +65,17 @@ struct Attempt {
     diagnostic_id: String,
     started_at: Instant,
     model: String,
-    probe: bool,
-    deadline: i64,
+    probe_deadline: Option<i64>,
     signal: CancellationToken,
     state: Mutex<State>,
 }
 
 impl Attempt {
     fn expired(&self) -> bool {
-        self.signal.is_cancelled() || now_ms() >= self.deadline
+        self.signal.is_cancelled() || self.probe_deadline.is_some_and(|at| now_ms() >= at)
     }
     fn reject(&self) {
-        if !self.probe {
+        if self.probe_deadline.is_none() {
             self.state
                 .lock()
                 .unwrap()
@@ -86,7 +85,7 @@ impl Attempt {
     }
     fn record_error(&self, error: EgressError, upstream: Option<ProbeResponse>) {
         let mut state = self.state.lock().unwrap();
-        if self.probe {
+        if self.probe_deadline.is_some() {
             let code = match error {
                 EgressError::AuthFailed { .. } => "AUTH_FAILED",
                 EgressError::Unreachable => "UNREACHABLE",
@@ -223,7 +222,7 @@ impl Call {
                     }
                     Some(Err(_)) => {
                         call.stage = "failed";
-                        if !call.attempt.probe {
+                        if call.attempt.probe_deadline.is_none() {
                             call.attempt
                                 .state
                                 .lock()
@@ -254,10 +253,9 @@ impl ProviderProxy {
     pub fn open_run(
         &self,
         conn: ProbeSnapshot,
-        deadline: i64,
         signal: CancellationToken,
     ) -> Result<AttemptHandle, AttemptDenied> {
-        self.open(conn, deadline, signal, false)
+        self.open(conn, None, signal)
     }
     pub fn open_probe(
         &self,
@@ -265,23 +263,26 @@ impl ProviderProxy {
         deadline: i64,
         signal: CancellationToken,
     ) -> Result<AttemptHandle, AttemptDenied> {
-        self.open(conn, deadline, signal, true)
+        self.open(conn, Some(deadline), signal)
     }
     fn open(
         &self,
         conn: ProbeSnapshot,
-        deadline: i64,
+        probe_deadline: Option<i64>,
         parent: CancellationToken,
-        probe: bool,
     ) -> Result<AttemptHandle, AttemptDenied> {
-        let remaining = deadline
-            .checked_sub(now_ms())
-            .filter(|d| (1..=AI_RUN_TIMEOUT_MS).contains(d))
-            .ok_or(AttemptDenied)?;
         if parent.is_cancelled() {
             return Err(AttemptDenied);
         }
-        let until = Instant::now() + Duration::from_millis(remaining as u64);
+        let until = probe_deadline
+            .map(|deadline| {
+                let remaining = deadline
+                    .checked_sub(now_ms())
+                    .filter(|d| (1..=PROBE_TIMEOUT_MS).contains(d))
+                    .ok_or(AttemptDenied)?;
+                Ok(Instant::now() + Duration::from_millis(remaining as u64))
+            })
+            .transpose()?;
         let signal = parent.child_token();
         let mut bytes = [0; 32];
         OsRng
@@ -292,13 +293,12 @@ impl ProviderProxy {
             diagnostic_id: crate::db::new_id(),
             started_at: Instant::now(),
             model: conn.model.clone(),
-            probe,
-            deadline,
+            probe_deadline,
             signal: signal.clone(),
             state: Mutex::new(State {
                 diagnostics_finished: false,
                 started: 0,
-                remaining: if probe { 4 } else { 12 },
+                remaining: if probe_deadline.is_some() { 4 } else { 12 },
                 in_flight: false,
                 completed: 0,
                 edit_failure: None,
@@ -306,27 +306,24 @@ impl ProviderProxy {
                 reauthorize: Arc::new(move || Some(conn.clone())),
             }),
         });
-        let attempts = Arc::downgrade(&self.attempts);
-        let key = capability.clone();
         self.attempts
             .lock()
             .unwrap()
-            .insert(key.clone(), attempt.clone());
-        tokio::spawn(async move {
-            let expired = tokio::select! {
-                _ = signal.cancelled() => false,
-                _ = sleep_until(until) => true,
-            };
-            let removed = attempts
-                .upgrade()
-                .and_then(|registry| registry.lock().unwrap().remove(&key));
-            if expired {
-                signal.cancel();
-                if let Some(attempt) = removed {
-                    attempt.reject();
+            .insert(capability.clone(), attempt.clone());
+        // Edit capabilities live only for the owning handle and its cancellation token.
+        if let Some(until) = until {
+            let attempts = Arc::downgrade(&self.attempts);
+            let key = capability.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = signal.cancelled() => (),
+                    _ = sleep_until(until) => signal.cancel(),
                 }
-            }
-        });
+                if let Some(registry) = attempts.upgrade() {
+                    registry.lock().unwrap().remove(&key);
+                }
+            });
+        }
         Ok(AttemptHandle {
             capability,
             attempt,
@@ -383,7 +380,7 @@ impl ProviderProxy {
             });
             None
         };
-        let policy = if attempt.probe {
+        let policy = if attempt.probe_deadline.is_some() {
             RelayPolicy {
                 tool_names: PROBE_TOOLS,
                 on_probe_response: Some(&capture),
@@ -520,7 +517,7 @@ mod tests {
     async fn separate_scopes_hold_budget_until_eof_or_drop() {
         let fake = Arc::new(Fake::default());
         let proxy = ProviderProxy::new(fake.clone());
-        let run = proxy.open_run(snapshot(), deadline(), token()).unwrap();
+        let run = proxy.open_run(snapshot(), token()).unwrap();
         let probe = proxy.open_probe(snapshot(), deadline(), token()).unwrap();
         assert_ne!(run.capability, probe.capability);
         for (attempt, limit) in [(&run, 12), (&probe, 4)] {
@@ -548,7 +545,7 @@ mod tests {
     #[tokio::test]
     async fn staged_tools_do_not_cross_attempts() {
         let proxy = ProviderProxy::new(Arc::new(Fake::default()));
-        let run = proxy.open_run(snapshot(), deadline(), token()).unwrap();
+        let run = proxy.open_run(snapshot(), token()).unwrap();
         let probe = proxy.open_probe(snapshot(), deadline(), token()).unwrap();
         for (attempt, name, ok) in [
             (&run, "list_sources", true),
@@ -581,13 +578,16 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let proxy = ProviderProxy::new(fake.clone());
         for at in [i64::MIN, 0, now_ms(), now_ms() + 130000] {
-            assert!(proxy.open_run(snapshot(), at, token()).is_err());
+            assert!(proxy.open_probe(snapshot(), at, token()).is_err());
         }
         let cancelled = token();
         cancelled.cancel();
+        assert!(proxy.open_run(snapshot(), cancelled.clone()).is_err());
         assert!(proxy.open_probe(snapshot(), deadline(), cancelled).is_err());
-        let expired = proxy.open_run(snapshot(), now_ms() + 30, token()).unwrap();
-        let closed = proxy.open_run(snapshot(), deadline(), token()).unwrap();
+        let expired = proxy
+            .open_probe(snapshot(), now_ms() + 30, token())
+            .unwrap();
+        let closed = proxy.open_run(snapshot(), token()).unwrap();
         closed.close();
         let dropped = proxy
             .open_probe(snapshot(), deadline(), token())
@@ -613,16 +613,13 @@ mod tests {
             );
         }
         assert!(fake.requests.lock().unwrap().is_empty());
-        assert_eq!(
-            expired.edit_failure().as_deref(),
-            Some("RELAY_REQUEST_REJECTED")
-        );
+        assert!(expired.attempt.signal.is_cancelled());
     }
     #[tokio::test]
     async fn reauthorization_runs_each_time_and_rejects_stale_or_wrong_model() {
         let fake = Arc::new(Fake::default());
         let proxy = ProviderProxy::new(fake.clone());
-        let run = proxy.open_run(snapshot(), deadline(), token()).unwrap();
+        let run = proxy.open_run(snapshot(), token()).unwrap();
         let calls = AtomicUsize::new(0);
         run.set_reauthorize(Arc::new(move || {
             match calls.fetch_add(1, Ordering::SeqCst) {
@@ -651,7 +648,7 @@ mod tests {
     #[tokio::test]
     async fn caller_and_attempt_abort_do_not_complete() {
         let proxy = ProviderProxy::new(Arc::new(Fake::default()));
-        let run = proxy.open_run(snapshot(), deadline(), token()).unwrap();
+        let run = proxy.open_run(snapshot(), token()).unwrap();
         let caller = token();
         let res = proxy
             .relay(&run.capability, incoming(), caller.clone())
@@ -672,11 +669,28 @@ mod tests {
         fake.cancel_on_resolve = Some(caller.clone());
         let fake = Arc::new(fake);
         let proxy = ProviderProxy::new(fake.clone());
-        let run = proxy.open_run(snapshot(), deadline(), token()).unwrap();
+        let run = proxy.open_run(snapshot(), token()).unwrap();
         let result = proxy.relay(&run.capability, incoming(), caller).await;
         assert_eq!(result.unwrap_err(), ProxyRelayError::AttemptDenied);
         assert!(fake.requests.lock().unwrap().is_empty());
         assert_eq!(run.completed(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_edit_stream_can_finish_and_start_another_turn() {
+        let fake = Fake::once(DialResponse {
+            status: 200,
+            content_type: "text/event-stream".into(),
+            body: Box::pin(stream::once(async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(bytes::Bytes::from_static(b"event"))
+            })),
+        });
+        let proxy = ProviderProxy::new(Arc::new(fake));
+        let run = proxy.open_run(snapshot(), token()).unwrap();
+        finish(call(&proxy, &run.capability).await.unwrap()).await;
+        finish(call(&proxy, &run.capability).await.unwrap()).await;
+        assert_eq!(run.completed(), 2);
     }
 
     #[tokio::test]
@@ -687,7 +701,7 @@ mod tests {
             body: Box::pin(stream::pending()),
         });
         let proxy = ProviderProxy::new(Arc::new(fake));
-        let run = proxy.open_run(snapshot(), deadline(), token()).unwrap();
+        let run = proxy.open_run(snapshot(), token()).unwrap();
         let response = call(&proxy, &run.capability).await.unwrap();
         let read = to_bytes(response.into_body(), 100);
         tokio::pin!(read);
@@ -707,7 +721,7 @@ mod tests {
             body: Box::pin(stream::iter([Err(EgressError::Unreachable)])),
         });
         let proxy = ProviderProxy::new(Arc::new(fake));
-        let run = proxy.open_run(snapshot(), deadline(), token()).unwrap();
+        let run = proxy.open_run(snapshot(), token()).unwrap();
         assert!(to_bytes(
             call(&proxy, &run.capability).await.unwrap().into_body(),
             100
@@ -743,7 +757,7 @@ mod tests {
                 let handle = if is_probe {
                     proxy.open_probe(snapshot(), deadline(), token())
                 } else {
-                    proxy.open_run(snapshot(), deadline(), token())
+                    proxy.open_run(snapshot(), token())
                 }
                 .unwrap();
                 assert!(call(&proxy, &handle.capability).await.is_err());

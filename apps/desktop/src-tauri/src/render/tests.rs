@@ -262,3 +262,23 @@ echo '{"ok":true,"browserSkipped":false}'"#,
         "INVALID_CANDIDATE"
     );
 }
+
+#[tokio::test]
+async fn long_edit_validation_remains_cancellable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut launch = RenderLaunch::from_resources(root);
+    launch.node = "/bin/sh".into();
+    launch.hyperframes_cli = root.join("cli.sh");
+    fs::write(root.join("index.html"), "<main></main>").unwrap();
+    fs::write(&launch.hyperframes_cli, "exec /bin/sleep 30").unwrap();
+    let signal = CancellationToken::new();
+    let check = validate_candidate(&launch, root, signal.clone());
+    tokio::pin!(check);
+    tokio::time::pause();
+    assert!(futures_util::poll!(&mut check).is_pending());
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    assert!(futures_util::poll!(&mut check).is_pending());
+    signal.cancel();
+    assert_eq!(check.await.unwrap_err(), "CANCELLED");
+}

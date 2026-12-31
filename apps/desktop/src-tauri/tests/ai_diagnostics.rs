@@ -3,7 +3,7 @@ mod common;
 use axum::body::to_bytes;
 use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream, StreamExt};
-use ponta_studio::{db::now_ms, providers::*};
+use ponta_studio::providers::*;
 use std::{
     io::{self, Write},
     net::IpAddr,
@@ -102,7 +102,6 @@ async fn timeout_logs_distinguish_headers_body_and_completed_responses_without_p
                     auth_header: ponta_studio::contracts::AuthHeader::XApiKey,
                     secret: String::from("private-api-key").into(),
                 },
-                now_ms() + 10_000,
                 CancellationToken::new(),
             )
             .unwrap();

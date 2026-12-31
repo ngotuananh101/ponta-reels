@@ -41,7 +41,7 @@ pub use source_policy::{
 pub use ai::{
     parse_agent_result, parse_ai_run_input, validate_idempotency_key, validate_probe_message,
     AgentResult, AgentTask, AiPhase, AiRunInput, AiRunState, AiRunView, AiUsage, ProbeResponse,
-    ProbeStatus, AI_RUN_TIMEOUT_MS, AI_WIRE_BYTES, PROBE_TIMEOUT_MS,
+    ProbeStatus, AI_WIRE_BYTES, PROBE_TIMEOUT_MS,
 };
 pub use providers::{
     normalize_gateway_base, parse_create_provider, parse_update_provider, validate_label,

@@ -1,6 +1,6 @@
 //! Locates bundled sidecar resources and runs the AI agent entrypoint.
 use crate::contracts::{
-    parse_agent_result, AgentResult, AgentTask, AI_RUN_TIMEOUT_MS, AI_WIRE_BYTES,
+    parse_agent_result, AgentResult, AgentTask, AI_WIRE_BYTES, PROBE_TIMEOUT_MS,
 };
 use crate::db::now_ms;
 use crate::error::AppError;
@@ -118,8 +118,8 @@ impl AgentLauncher {
 
     /// Runs one agent task against a fresh loopback relay capability.
     ///
-    /// User cancellation maps to `ATTEMPT_LOST`; an expired task deadline or the
-    /// 120 s operation cap maps to `TIMEOUT`. Invalid launch arguments return
+    /// User cancellation maps to `ATTEMPT_LOST`; an expired probe
+    /// deadline maps to `TIMEOUT`. Invalid launch arguments return
     /// `INVALID_REQUEST`, a spawn failure `AGENT_LAUNCH_FAILED`, and a missing,
     /// oversized or malformed result `AGENT_NO_RESPONSE`. Errors never include
     /// task text, agent output or the capability.
@@ -138,24 +138,23 @@ impl AgentLauncher {
         if payload.len() > AI_WIRE_BYTES {
             return Err(invalid());
         }
-        let deadline_ms = task_deadline(task).ok_or_else(invalid)?;
-        let remaining = deadline_ms
-            .checked_sub(now_ms())
-            .ok_or_else(|| AppError::new("TIMEOUT", "Agent attempt timed out"))?;
         if signal.is_cancelled() {
             return Ok(AgentResult::Failure {
                 code: "ATTEMPT_LOST".into(),
             });
         }
-        if remaining <= 0 {
-            return Ok(AgentResult::Failure {
-                code: "TIMEOUT".into(),
-            });
-        }
-        let cap = remaining.min(AI_RUN_TIMEOUT_MS);
-        let duration =
-            Duration::from_millis(u64::try_from(cap).unwrap_or(AI_RUN_TIMEOUT_MS as u64));
-        let deadline = Instant::now() + duration;
+        let deadline = match task {
+            AgentTask::Edit { .. } => None,
+            AgentTask::Probe { deadline_ms, .. } => {
+                let remaining = deadline_ms.saturating_sub(now_ms()).min(PROBE_TIMEOUT_MS);
+                if remaining <= 0 {
+                    return Ok(AgentResult::Failure {
+                        code: "TIMEOUT".into(),
+                    });
+                }
+                Some(Instant::now() + Duration::from_millis(remaining as u64))
+            }
+        };
 
         let work = tempfile::Builder::new()
             .prefix("studio-agent-")
@@ -210,7 +209,15 @@ impl AgentLauncher {
             let _ = stdin.shutdown().await;
         });
         let mut stdout_future = std::pin::pin!(read_bounded(stdout, AI_WIRE_BYTES));
-        let outcome = collect(&mut guard, &mut stdout_future, deadline, &signal).await;
+        let outcome = {
+            let result = collect(&mut guard, &mut stdout_future, &signal);
+            match deadline {
+                Some(at) => tokio::time::timeout_at(at, result)
+                    .await
+                    .unwrap_or(Collected::TimedOut),
+                None => result.await,
+            }
+        };
         match outcome {
             Collected::Result(result) => {
                 guard.kill_tree();
@@ -255,12 +262,10 @@ enum Collected {
 /// The stdin writer and stderr ring run as tasks, so a child that stops reading
 /// stdin or writes heavily to stderr cannot stall result collection. When the
 /// direct child exits, its process group is killed so descendants cannot keep
-/// inherited stdout handles open; trailing output is then drained within the
-/// remaining deadline.
+/// inherited stdout handles open; trailing output is then drained.
 async fn collect<F>(
     guard: &mut ChildGuard,
     stdout: &mut std::pin::Pin<&mut F>,
-    deadline: Instant,
     signal: &CancellationToken,
 ) -> Collected
 where
@@ -269,14 +274,12 @@ where
     tokio::select! {
         biased;
         _ = signal.cancelled() => Collected::Cancelled,
-        _ = tokio::time::sleep_until(deadline) => Collected::TimedOut,
         _result = guard.wait() => {
             guard.kill_tree();
             // Drain output the child wrote before exiting; descendants are gone.
             tokio::select! {
                 biased;
                 _ = signal.cancelled() => Collected::Cancelled,
-                _ = tokio::time::sleep_until(deadline) => Collected::TimedOut,
                 read = stdout.as_mut() => match read {
                     Ok(bytes) => classify(&bytes),
                     Err(_) => Collected::Invalid,
@@ -306,14 +309,6 @@ async fn cleanup(
     let _ = tokio::time::timeout(grace, guard.wait()).await;
     let _ = tokio::time::timeout(grace, writer).await;
     let _ = tokio::time::timeout(grace, stderr).await;
-}
-
-fn task_deadline(task: &AgentTask) -> Option<i64> {
-    match task {
-        AgentTask::Probe { deadline_ms, .. } | AgentTask::Edit { deadline_ms, .. } => {
-            Some(*deadline_ms)
-        }
-    }
 }
 
 fn configure_env(
@@ -639,7 +634,6 @@ mod tests {
         std::env::set_var("PONTA_TEST_SECRET", "do-not-leak");
         let task = AgentTask::Edit {
             model: "claude-test".into(),
-            deadline_ms: crate::db::now_ms() + 5_000,
             prompt: "secret prompt".into(),
             sources: Default::default(),
         };
@@ -825,7 +819,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         let oversized = AgentTask::Edit {
             model: "claude-test".into(),
-            deadline_ms: crate::db::now_ms() + 5_000,
             prompt: "x".repeat(AI_WIRE_BYTES),
             sources: Default::default(),
         };

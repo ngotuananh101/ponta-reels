@@ -98,13 +98,12 @@ impl AiService {
     }
     async fn process_next(&self) -> AppResult<()> {
         let signal = CancellationToken::new();
-        let deadline = now_ms() + AI_RUN_TIMEOUT_MS;
         let claimed = self.db.with(|c| {
             if self.worker.closed.load(Ordering::Acquire) {
                 return Ok(None);
             }
             let Some((id, project)) = c.query_row("SELECT id,project_id FROM ai_runs WHERE state='queued'", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else { return Ok(None) };
-            c.execute("UPDATE ai_runs SET state='running',phase='editing',sequence=sequence+1,started_at=?,deadline_at=? WHERE id=?", params![now_ms(), deadline, id])?;
+            c.execute("UPDATE ai_runs SET state='running',phase='editing',sequence=sequence+1,started_at=?,deadline_at=NULL WHERE id=?", params![now_ms(), id])?;
             let run = get(c, &id)?;
             *self.worker.active.lock().unwrap() = Some((id, signal.clone()));
             Ok(Some((run, project)))
@@ -112,16 +111,16 @@ impl AiService {
         let Some((run, project)) = claimed else {
             return Ok(());
         };
-        tracing::info!(target: "ponta_studio::ai::diagnostics",
-            run_id = %run.id, timeout_ms = AI_RUN_TIMEOUT_MS, "ai_run_started");
+        let started = tokio::time::Instant::now();
+        tracing::info!(target: "ponta_studio::ai::diagnostics", run_id = %run.id, "ai_run_started");
         self.emit(&run);
         let result = tokio::select! {
-        biased;
-        _ = signal.cancelled()=>Err(error("CANCELLED")),
-        outcome=tokio::time::timeout(Duration::from_millis(AI_RUN_TIMEOUT_MS as u64),self.edit(&run,&project,deadline,signal.clone()))=>outcome.unwrap_or_else(|_|Err(error("TIMEOUT"))),
+            biased;
+            _ = signal.cancelled() => Err(error("CANCELLED")),
+            outcome = self.edit(&run, &project, signal.clone()) => outcome,
         };
         signal.cancel();
-        let result = self.finish(&run, deadline, result);
+        let result = self.finish(&run, started, result);
         *self.worker.active.lock().unwrap() = None;
         self.emit(&result?);
         Ok(())
@@ -129,7 +128,7 @@ impl AiService {
     fn finish(
         &self,
         run: &AiRunView,
-        deadline: i64,
+        started: tokio::time::Instant,
         result: AppResult<(Proposal, Option<AiUsage>)>,
     ) -> AppResult<AiRunView> {
         self.db.with(|c| {
@@ -141,8 +140,6 @@ impl AiService {
                 Err(error(current.error_code.as_deref().unwrap_or("CANCELLED")))
             } else if current.state != AiRunState::Running {
                 return Ok(current);
-            } else if now >= deadline {
-                Err(error("TIMEOUT"))
             } else if ProviderService::edit_choice(&tx, &run.provider.id, run.provider.config_version).is_err() {
                 Err(error("PROVIDER_CHANGED"))
             } else {
@@ -150,7 +147,7 @@ impl AiService {
             };
             tracing::info!(target: "ponta_studio::ai::diagnostics",
                 run_id = %run.id, stage = ?current.phase,
-                elapsed_ms = now.saturating_sub(deadline.saturating_sub(AI_RUN_TIMEOUT_MS)),
+                elapsed_ms = started.elapsed().as_millis() as u64,
                 code = result.as_ref().err().map(|e| e.code.as_str()).unwrap_or("OK"),
                 "ai_run_finished");
             match result {

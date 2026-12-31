@@ -3,11 +3,10 @@ export const modelId = z.string().max(160).refine(value => !/\p{Cc}/u.test(value
 const prompt = z.string().min(1).max(8192).refine(value => !!value.trim() && !value.includes('\0') && Buffer.byteLength(value) <= 8192);
 export const aiUsage = z.strictObject({ inputTokens: z.int().nonnegative().nullable(), outputTokens: z.int().nonnegative().nullable(),
   estimatedCostUsd: z.number().nonnegative().nullable(), durationMs: z.int().nonnegative().nullable() });
-const taskFields = { model: modelId, deadlineMs: z.int().positive() };
 const sourceText = z.string().max(512_000).refine(text => !text.includes('\0'));
 const sourcePath = z.string().min(1).max(512);
-export const agentTask = z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('probe'), ...taskFields }),
-  z.strictObject({ kind: z.literal('edit'), ...taskFields, prompt, sources: z.record(sourcePath, sourceText) })]);
+export const agentTask = z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('probe'), model: modelId, deadlineMs: z.int().positive() }),
+  z.strictObject({ kind: z.literal('edit'), model: modelId, prompt, sources: z.record(sourcePath, sourceText) })]);
 export type AgentTask = z.infer<typeof agentTask>;
 export type SourceDelta = Record<string, string | null>;
 export const agentResult = z.discriminatedUnion('ok', [

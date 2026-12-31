@@ -3,6 +3,7 @@ extern crate self as ponta_studio;
 pub mod ai;
 pub mod assets;
 mod commands;
+mod machine;
 pub mod contracts;
 pub mod db;
 pub mod error;

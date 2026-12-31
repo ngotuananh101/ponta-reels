@@ -1,7 +1,7 @@
 use super::ProbeSnapshot;
 use crate::contracts::{
     normalize_gateway_base, validate_probe_message, AuthHeader, ProbeResponse, ProviderKind,
-    AI_RUN_TIMEOUT_MS, AI_WIRE_BYTES, CLAUDE_ORIGIN,
+    AI_WIRE_BYTES, CLAUDE_ORIGIN,
 };
 use axum::{body::Body, response::Response};
 use bytes::Bytes;
@@ -15,7 +15,7 @@ use std::{
     pin::Pin,
     time::Duration,
 };
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -244,23 +244,20 @@ impl PinnedDialer for ReqwestDialer {
             Ok(DialResponse {
                 status,
                 content_type,
-                body: bounded_body(body, signal, transfer_deadline()),
+                body: bounded_body(body, signal),
             })
         })
     }
 }
 
-fn transfer_deadline() -> Instant {
-    Instant::now() + Duration::from_millis(AI_RUN_TIMEOUT_MS as u64)
-}
-fn bounded_body(body: DialBody, signal: CancellationToken, deadline: Instant) -> DialBody {
+fn bounded_body(body: DialBody, signal: CancellationToken) -> DialBody {
     Box::pin(stream::try_unfold(
         (body, AI_WIRE_BYTES, signal),
         move |(mut body, left, signal)| async move {
             let next = tokio::select! {
                 biased;
                 _ = signal.cancelled() => return Err(Unreachable),
-                item = timeout_at(deadline, body.next()) => item.map_err(|_| Unreachable)?,
+                item = body.next() => item,
             };
             let Some(chunk) = next.transpose()? else {
                 return Ok(None);
@@ -546,8 +543,7 @@ pub(super) async fn relay_for_call(
     signal: CancellationToken,
     caller: &CancellationToken,
 ) -> Result<Response, EgressError> {
-    let deadline = transfer_deadline();
-    let cancelled = || signal.is_cancelled() || caller.is_cancelled() || Instant::now() >= deadline;
+    let cancelled = || signal.is_cancelled() || caller.is_cancelled();
     let send = async {
         let body = validate_body(request, &conn.model, policy.tool_names)?;
         if !(1..=4096).contains(&conn.secret.len())
@@ -600,7 +596,7 @@ pub(super) async fn relay_for_call(
             .trim()
             .to_ascii_lowercase();
         if status == 200 && media == "text/event-stream" {
-            let body = bounded_body(upstream.body, signal.clone(), deadline);
+            let body = bounded_body(upstream.body, signal.clone());
             let mut response = Response::new(Body::from_stream(guard_credential(
                 body,
                 conn.secret.clone(),
@@ -647,7 +643,7 @@ pub(super) async fn relay_for_call(
         biased;
         _ = signal.cancelled() => Err(Unreachable),
         _ = caller.cancelled() => Err(Unreachable),
-        result = timeout_at(deadline, send) => result.unwrap_or(Err(Unreachable)),
+        result = send => result,
     }
 }
 

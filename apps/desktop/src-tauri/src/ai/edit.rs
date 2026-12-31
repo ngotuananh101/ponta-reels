@@ -46,7 +46,6 @@ impl AiService {
         &self,
         run: &AiRunView,
         project: &str,
-        deadline: i64,
         signal: CancellationToken,
     ) -> AppResult<(Proposal, Option<AiUsage>)> {
         let base = self
@@ -59,14 +58,13 @@ impl AiService {
         let snapshot = providers.edit_snapshot(&choice)?;
         let handle = self
             .proxy
-            .open_run(snapshot, deadline, signal.clone())
+            .open_run(snapshot, signal.clone())
             .map_err(|_| error("ATTEMPT_LOST"))?;
         handle.set_reauthorize(Arc::new(move || providers.edit_snapshot(&choice).ok()));
         tracing::info!(target: "ponta_studio::ai::diagnostics",
             run_id = %run.id, attempt_id = handle.diagnostic_id(), "ai_agent_started");
         let task = AgentTask::Edit {
             model: run.provider.model.clone(),
-            deadline_ms: deadline,
             prompt: run.prompt.clone(),
             sources: sources.clone(),
         };
